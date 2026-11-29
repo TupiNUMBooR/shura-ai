@@ -2,7 +2,7 @@
 
 Шура 💜 — хитрая цифровая девчонка на базе ChatGPT, живущая в мессенджере MAX. Поможет разобраться с чем угодно, подкинет неожиданную идею и иногда подколет. Ну, разберёмся!
 
-![Banner](docs/banner2.jpg)
+![Banner](docs/artwork/banner2.jpg)
 
 ![Latest Release](https://img.shields.io/github/v/release/TupiNUMBooR/shura-ai)
 ![Release Date](https://img.shields.io/github/release-date/TupiNUMBooR/shura-ai)
@@ -14,6 +14,8 @@
 ![ms-yookassa Size](https://img.shields.io/docker/image-size/tupinumboor/shura-ai-ms-yookassa/latest?label=ms-yookassa&logo=docker)
 
 **Links:** [GitHub](https://github.com/TupiNUMBooR/shura-ai) | [Docker Hub: ms-max](https://hub.docker.com/r/tupinumboor/shura-ai-ms-max) | [Docker Hub: ms-openai](https://hub.docker.com/r/tupinumboor/shura-ai-ms-openai) | [Docker Hub: ms-logs](https://hub.docker.com/r/tupinumboor/shura-ai-ms-logs) | [Docker Hub: ms-yookassa](https://hub.docker.com/r/tupinumboor/shura-ai-ms-yookassa)
+
+<img src="docs/artwork/qr.png" alt="QR-код" width="300">
 
 ## Настройка
 
