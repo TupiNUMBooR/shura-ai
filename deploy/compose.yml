@@ -5,6 +5,10 @@ services:
     restart: unless-stopped
     environment:
       SHURA_DB_PATH: /data/shura-ai.sqlite
+      SHOP_ENABLED: ${SHOP_ENABLED:-1}
+      SHOW_CREDITS: ${SHOW_CREDITS:-true}
+      SHOW_TRANSCRIPTION: ${SHOW_TRANSCRIPTION:-true}
+      SHURA_AI_CONCURRENCY: ${SHURA_AI_CONCURRENCY:-4}
       MAX_GATEWAY_URL: http://max-gateway:8080
       OPENAI_GATEWAY_URL: http://openai-gateway:8080
       YOOKASSA_GATEWAY_URL: http://yookassa-gateway:8080

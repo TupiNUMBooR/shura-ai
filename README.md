@@ -8,10 +8,10 @@
 ![Release Date](https://img.shields.io/github/release-date/TupiNUMBooR/shura-ai)
 ![Build](https://img.shields.io/github/actions/workflow/status/TupiNUMBooR/shura-ai/release.yml?label=build&logo=githubactions)
 
-![Top Lang](https://img.shields.io/github/languages/top/TupiNUMBooR/shura-ai?logo=gnubash)
+![Top Lang](https://img.shields.io/github/languages/top/TupiNUMBooR/shura-ai?logo=go)
 ![License](https://img.shields.io/github/license/TupiNUMBooR/shura-ai)
 
-[Открыть Шуру в MAX](https://web.max.ru/829005994) · [GitHub](https://github.com/TupiNUMBooR/shura-ai)
+[Шура в MAX](https://web.max.ru/829005994) · [GitHub](https://github.com/TupiNUMBooR/shura-ai)
 
 <img src="docs/artwork/qr.png" alt="QR-код" width="300">
 

@@ -1,0 +1,590 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type testPlatform struct {
+	mu       sync.Mutex
+	messages map[string][]string
+	seen     int
+	typing   int
+}
+
+func (p *testPlatform) serve(w http.ResponseWriter, r *http.Request) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	switch {
+	case r.URL.Path == "/v1/messages":
+		var message outgoingMessage
+		if json.NewDecoder(r.Body).Decode(&message) != nil || r.Header.Get("Idempotency-Key") == "" {
+			w.WriteHeader(400)
+			return
+		}
+		if p.messages == nil {
+			p.messages = make(map[string][]string)
+		}
+		p.messages[message.ChatID] = append(p.messages[message.ChatID], message.Text)
+		w.WriteHeader(201)
+		fmt.Fprint(w, `{"message_ids":["delivered"]}`)
+	case strings.HasSuffix(r.URL.Path, "/seen"):
+		p.seen++
+		w.WriteHeader(204)
+	case strings.HasSuffix(r.URL.Path, "/typing"):
+		p.typing++
+		w.WriteHeader(204)
+	default:
+		w.WriteHeader(204)
+	}
+}
+
+func (p *testPlatform) text(chat string) string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return strings.Join(p.messages[chat], "|")
+}
+
+func testApp(t *testing.T, gateway http.HandlerFunc, platform http.HandlerFunc) (*app, *httptest.Server) {
+	t.Helper()
+	packages, err := loadCreditPackages()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := openStore(filepath.Join(t.TempDir(), "shura.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	upstream := httptest.NewServer(gateway)
+	t.Cleanup(upstream.Close)
+	messenger := httptest.NewServer(platform)
+	t.Cleanup(messenger.Close)
+	a := &app{
+		packages: packages,
+		cfg: config{gatewayID: "max-main", messenger: messenger.URL, openAI: upstream.URL,
+			yookassa: upstream.URL, npd: upstream.URL, shop: true, creditsPerUSD: 100000, contextBytes: 256000},
+		db: db, client: http.DefaultClient, aiSlots: make(chan struct{}, 4), wake: make(chan struct{}, 1),
+	}
+	server := httptest.NewServer(a.routes())
+	t.Cleanup(server.Close)
+	return a, server
+}
+
+func startWorkers(t *testing.T, a *app) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		a.work(ctx)
+	}()
+	t.Cleanup(func() { cancel(); <-done })
+}
+
+func await(t *testing.T, description string, ready func() bool) {
+	t.Helper()
+	until := time.Now().Add(8 * time.Second)
+	for time.Now().Before(until) {
+		if ready() {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", description)
+}
+
+func post(t *testing.T, endpoint, contentType string, body io.Reader, status int) {
+	t.Helper()
+	resp, err := http.Post(endpoint, contentType, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != status {
+		data, _ := io.ReadAll(resp.Body)
+		t.Fatalf("POST %s: %d, want %d: %s", endpoint, resp.StatusCode, status, data)
+	}
+}
+
+func sendEvent(t *testing.T, server *httptest.Server, e event) {
+	t.Helper()
+	e.GatewayID = "max-main"
+	if e.Type == "" {
+		e.Type = "message_received"
+		e.ChatType = "dialog"
+		e.MessageID = e.EventID
+	}
+	raw, err := json.Marshal(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	post(t, server.URL+"/v1/events/messenger", "application/json", bytes.NewReader(raw), 204)
+}
+
+func aiResponse(w http.ResponseWriter, text, cost string) {
+	fmt.Fprintf(w, `{"response":{"status":"completed","output":[
+		{"type":"message","role":"assistant","content":[{"type":"output_text","text":%q}]}]},"cost_usd":%s}`, text, cost)
+}
+
+func scalar(t *testing.T, a *app, query string, args ...any) int64 {
+	t.Helper()
+	var value int64
+	if err := a.db.QueryRow(query, args...).Scan(&value); err != nil {
+		t.Fatal(err)
+	}
+	return value
+}
+
+func TestMultipartAndNullCost(t *testing.T) {
+	var p testPlatform
+	var transcriptions, responses atomic.Int32
+	a, server := testApp(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/audio/transcriptions":
+			transcriptions.Add(1)
+			file, _, err := r.FormFile("file")
+			if err != nil {
+				t.Error(err)
+				w.WriteHeader(400)
+				return
+			}
+			defer file.Close()
+			raw, _ := io.ReadAll(file)
+			if string(raw) != "voice-bytes" {
+				t.Errorf("incorrect voice bytes: %q", raw)
+			}
+			fmt.Fprint(w, `{"response":{"text":"голос"},"cost_usd":0.000012}`)
+		case "/v1/responses":
+			responses.Add(1)
+			raw, _ := io.ReadAll(r.Body)
+			if !bytes.Contains(raw, []byte("голос")) {
+				t.Error("transcription missing from AI input")
+			}
+			aiResponse(w, "готово", "null")
+		default:
+			w.WriteHeader(404)
+		}
+	}, p.serve)
+	startWorkers(t, a)
+	var body bytes.Buffer
+	mp := multipart.NewWriter(&body)
+	_ = mp.WriteField("event", `{"type":"message_received","gateway_id":"max-main","event_id":"voice",
+		"chat_id":"chat","user_id":"user","chat_type":"dialog","message_id":"voice",
+		"attachments":[{"part":"file_1","filename":"voice.ogg","content_type":"audio/ogg"}]}`)
+	file, _ := mp.CreateFormFile("file_1", "voice.ogg")
+	_, _ = file.Write([]byte("voice-bytes"))
+	_ = mp.Close()
+	for range 2 {
+		post(t, server.URL+"/v1/events/messenger", mp.FormDataContentType(), bytes.NewReader(body.Bytes()), 204)
+	}
+	await(t, "one reply", func() bool { return p.text("chat") == "готово" })
+	if got := scalar(t, a, "SELECT sum(delta) FROM credit_entries"); got != 998 {
+		t.Fatalf("balance=%d, want 998", got)
+	}
+	if transcriptions.Load() != 1 || responses.Load() != 1 || scalar(t, a, "SELECT count(*) FROM messenger_inbox") != 1 {
+		t.Fatal("duplicate callback repeated work")
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.seen != 1 {
+		t.Fatalf("seen=%d, want 1", p.seen)
+	}
+}
+
+func TestResetAndParallelChats(t *testing.T) {
+	var p testPlatform
+	started, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	a, server := testApp(t, func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		switch {
+		case bytes.Contains(raw, []byte("FIRST_SENTENCE")):
+			close(started)
+			select {
+			case <-release:
+				aiResponse(w, "first answer", "0")
+			case <-r.Context().Done():
+			}
+		case bytes.Contains(raw, []byte("AFTER_RESET")):
+			if bytes.Contains(raw, []byte("FIRST_SENTENCE")) || bytes.Contains(raw, []byte("DROP_ME")) {
+				t.Error("reset leaked old text into new context")
+			}
+			aiResponse(w, "after reset", "0")
+		default:
+			aiResponse(w, "parallel", "0")
+		}
+	}, p.serve)
+	startWorkers(t, a)
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	sendEvent(t, server, event{EventID: "a", ChatID: "a", UserID: "a", Text: "FIRST_SENTENCE"})
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("AI did not start")
+	}
+	sendEvent(t, server, event{EventID: "drop", ChatID: "a", UserID: "a", Text: "DROP_ME"})
+	sendEvent(t, server, event{EventID: "reset", ChatID: "a", UserID: "a", Text: "/reset"})
+	sendEvent(t, server, event{EventID: "new", ChatID: "a", UserID: "a", Text: "AFTER_RESET"})
+	sendEvent(t, server, event{EventID: "parallel", ChatID: "b", UserID: "b", Text: "OTHER_THREAD"})
+	await(t, "other chat", func() bool { return p.text("b") == "parallel" })
+	if p.text("a") != "" {
+		t.Fatal("reset reply sent while AI request was running")
+	}
+	releaseOnce.Do(func() { close(release) })
+	await(t, "ordered replies", func() bool {
+		return p.text("a") == "first answer|Начали новый диалог 💜|after reset"
+	})
+}
+
+func TestPaidAndTestOrders(t *testing.T) {
+	var p testPlatform
+	var receipts atomic.Int32
+	var creates atomic.Int32
+	a, server := testApp(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/payments":
+			creates.Add(1)
+			key := r.Header.Get("Idempotency-Key")
+			fmt.Fprintf(w, `{"payment_id":%q,"payment_url":"https://pay.example/confirm","status":"pending"}`, key)
+		case "/v1/receipts":
+			receipts.Add(1)
+			w.WriteHeader(201)
+			fmt.Fprint(w, `{"id":"receipt","url":"https://tax.example/receipt"}`)
+		default:
+			w.WriteHeader(404)
+		}
+	}, p.serve)
+	startWorkers(t, a)
+	sendEvent(t, server, event{EventID: "buy", ChatID: "chat", UserID: "user", Text: "/buy"})
+	for _, testing := range []bool{true, false} {
+		eventID := fmt.Sprintf("click-%t", testing)
+		click := event{Type: "button_pressed", EventID: eventID, ChatID: "chat",
+			UserID: "user", InteractionID: eventID, Payload: "buy:1000"}
+		sendEvent(t, server, click)
+		sendEvent(t, server, click)
+		var key string
+		await(t, "pending payment", func() bool {
+			return a.db.QueryRow("SELECT id FROM orders WHERE status='pending' AND source_event_id=?", eventID).Scan(&key) == nil
+		})
+		raw := fmt.Sprintf(`{"idempotency_key":%q,"payment":{"id":%q,"status":"succeeded","paid":true,
+			"test":%t,"captured_at":"2026-12-07T12:00:00Z","description":"1000 кредитов для Шуры",
+			"amount":{"value":"19.00","currency":"RUB"}}}`, key, key, testing)
+		for range 2 {
+			post(t, server.URL+"/v1/events/payment", "application/json", strings.NewReader(raw), 204)
+		}
+		if testing {
+			if receipts.Load() != 0 || scalar(t, a, "SELECT count(*) FROM orders WHERE receipt_status='skipped'") != 1 {
+				t.Fatal("test payment unexpectedly created a receipt")
+			}
+		}
+	}
+	await(t, "receipt message", func() bool { return strings.Contains(p.text("chat"), "Чек: https://tax.example/receipt") })
+	if creates.Load() != 2 || receipts.Load() != 1 || scalar(t, a, "SELECT sum(delta) FROM credit_entries") != 3000 {
+		t.Fatal("payment, receipt or credit was duplicated")
+	}
+}
+
+func TestPurchaseButtonDoesNotWaitForGeneration(t *testing.T) {
+	var p testPlatform
+	started, release := make(chan struct{}), make(chan struct{})
+	a, server := testApp(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/payments":
+			fmt.Fprint(w, `{"payment_id":"payment","payment_url":"https://pay.example/confirm","status":"pending"}`)
+		case "/v1/responses":
+			close(started)
+			select {
+			case <-release:
+				aiResponse(w, "ответ", "0")
+			case <-r.Context().Done():
+			}
+		default:
+			w.WriteHeader(404)
+		}
+	}, p.serve)
+	startWorkers(t, a)
+	defer close(release)
+	sendEvent(t, server, event{EventID: "message", ChatID: "chat", UserID: "user", Text: "question"})
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("AI did not start")
+	}
+	sendEvent(t, server, event{Type: "button_pressed", EventID: "click", ChatID: "chat",
+		UserID: "user", InteractionID: "button", Payload: "buy:1000"})
+	await(t, "payment link during generation", func() bool {
+		return p.text("chat") == "Оплата 1000 кредитов за 19 ₽"
+	})
+}
+
+func TestMissingHistoryImage(t *testing.T) {
+	var p testPlatform
+	var queries atomic.Int32
+	a, server := testApp(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/files":
+			fmt.Fprint(w, `{"response":{"id":"file-old"}}`)
+		case "/v1/responses":
+			raw, _ := io.ReadAll(r.Body)
+			switch queries.Add(1) {
+			case 1:
+				if !bytes.Contains(raw, []byte(`"detail":"auto"`)) {
+					t.Error("new image missing detail")
+				}
+				aiResponse(w, "вижу", "0")
+			case 2:
+				if !bytes.Contains(raw, []byte("file-old")) || !bytes.Contains(raw, []byte(`"detail":"auto"`)) {
+					t.Error("stored legacy image missing file ID or detail")
+				}
+				w.WriteHeader(400)
+				fmt.Fprint(w, `{"error":{"code":"image_file_not_found","message":"file-old"}}`)
+			default:
+				if bytes.Contains(raw, []byte("file-old")) || !bytes.Contains(raw, []byte("вижу")) {
+					t.Error("fallback should preserve the answer and drop the missing image")
+				}
+				aiResponse(w, "помню текст", "0")
+			}
+		}
+	}, p.serve)
+	startWorkers(t, a)
+	var body bytes.Buffer
+	mp := multipart.NewWriter(&body)
+	_ = mp.WriteField("event", `{"type":"message_received","gateway_id":"max-main","event_id":"picture",
+		"chat_id":"chat","user_id":"user","chat_type":"dialog","message_id":"picture",
+		"attachments":[{"part":"file_1","filename":"photo.png","content_type":"image/png"}]}`)
+	file, _ := mp.CreateFormFile("file_1", "photo.png")
+	_, _ = file.Write([]byte("png"))
+	_ = mp.Close()
+	post(t, server.URL+"/v1/events/messenger", mp.FormDataContentType(), bytes.NewReader(body.Bytes()), 204)
+	await(t, "image response", func() bool { return p.text("chat") == "вижу" })
+	if _, err := a.db.Exec(`UPDATE ai_input SET input_json=json_remove(CAST(input_json AS TEXT),'$[0].content[0].detail')
+		WHERE role='user'`); err != nil {
+		t.Fatal(err)
+	}
+	sendEvent(t, server, event{EventID: "later", ChatID: "chat", UserID: "user", Text: "помнишь?"})
+	await(t, "image-free retry", func() bool { return p.text("chat") == "вижу|помню текст" })
+	if queries.Load() != 3 {
+		t.Fatalf("got %d generations, want 3", queries.Load())
+	}
+}
+
+func TestOpenAIErrorIncludesReason(t *testing.T) {
+	cause := errors.New("/v1/responses: HTTP 400 request_id=\"req-test\"")
+	raw := []byte(`{"error":{"code":"missing_required_parameter","param":"input","message":"Image detail is required.\nSecond line."}}`)
+	err := openAIError(raw, cause)
+	want := `/v1/responses: HTTP 400 request_id="req-test" error.code="missing_required_parameter" error.param="input" error.message="Image detail is required.\nSecond line."`
+	if !errors.Is(err, cause) || err.Error() != want {
+		t.Fatalf("got %v, want %s", err, want)
+	}
+}
+
+func TestRechargeWaitsForNewMessage(t *testing.T) {
+	var p testPlatform
+	var requests atomic.Int32
+	a, server := testApp(t, func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		raw, _ := io.ReadAll(r.Body)
+		if !bytes.Contains(raw, []byte("BEFORE_RECHARGE")) || !bytes.Contains(raw, []byte("AFTER_RECHARGE")) {
+			t.Error("new request did not include both accumulated messages")
+		}
+		aiResponse(w, "после пополнения", "0")
+	}, p.serve)
+	sendEvent(t, server, event{EventID: "start", ChatID: "chat", UserID: "user", Text: "/start"})
+	if _, err := a.db.Exec(`INSERT INTO credit_entries(user_id,kind,source_key,delta,created_at)
+		SELECT id,'fixture','debit',-1000,? FROM users`, now()); err != nil {
+		t.Fatal(err)
+	}
+	sendEvent(t, server, event{EventID: "before", ChatID: "chat", UserID: "user", Text: "BEFORE_RECHARGE"})
+	if _, err := a.db.Exec(`INSERT INTO credit_entries(user_id,kind,source_key,delta,created_at)
+		SELECT id,'fixture','recharge',1000,? FROM users`, now()); err != nil {
+		t.Fatal(err)
+	}
+	startWorkers(t, a)
+	await(t, "deferred preparation", func() bool {
+		return scalar(t, a, "SELECT count(*) FROM ai_input WHERE state='preparing'") == 1
+	})
+	if requests.Load() != 0 || scalar(t, a, "SELECT armed FROM chats") != 0 {
+		t.Fatal("recharge woke a message that arrived before it")
+	}
+	sendEvent(t, server, event{EventID: "after", ChatID: "chat", UserID: "user", Text: "AFTER_RECHARGE"})
+	await(t, "response after recharge", func() bool {
+		return strings.Contains(p.text("chat"), "после пополнения")
+	})
+}
+
+func TestResetStopsRetryAfterFailure(t *testing.T) {
+	var p testPlatform
+	var requests atomic.Int32
+	started, release := make(chan struct{}), make(chan struct{})
+	a, server := testApp(t, func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			close(started)
+			select {
+			case <-release:
+				w.WriteHeader(504)
+			case <-r.Context().Done():
+			}
+			return
+		}
+		t.Error("Old request retried after reset")
+		w.WriteHeader(500)
+	}, p.serve)
+	startWorkers(t, a)
+	sendEvent(t, server, event{EventID: "ask", ChatID: "chat", UserID: "user", Text: "Before reset"})
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("AI did not start")
+	}
+	sendEvent(t, server, event{EventID: "reset", ChatID: "chat", UserID: "user", Text: "/reset"})
+	close(release)
+	await(t, "reset after failed response", func() bool { return p.text("chat") == "Начали новый диалог 💜" })
+	if requests.Load() != 1 || scalar(t, a, "SELECT armed+retry_at+ai_failures FROM chats") != 0 {
+		t.Fatal("reset left old work scheduled")
+	}
+}
+
+func TestRestartAfterCommittedReply(t *testing.T) {
+	var p testPlatform
+	var requests atomic.Int32
+	a, server := testApp(t, func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		aiResponse(w, "сохранено", "0.000010")
+	}, p.serve)
+	sendEvent(t, server, event{EventID: "one", ChatID: "chat", UserID: "user", Text: "one"})
+	if err := a.runChat(context.Background(), "1"); err != nil {
+		t.Fatal(err)
+	}
+	if scalar(t, a, "SELECT sum(delta) FROM credit_entries") != 999 ||
+		scalar(t, a, "SELECT count(*) FROM messenger_outbox WHERE status='pending'") != 1 {
+		t.Fatal("answer and charge were not saved before delivery")
+	}
+	var path string
+	var unused any
+	if err := a.db.QueryRow("PRAGMA database_list").Scan(&unused, &unused, &path); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := openStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { reopened.Close() })
+	restarted := &app{cfg: a.cfg, db: reopened, client: a.client, packages: a.packages,
+		aiSlots: make(chan struct{}, 4), wake: make(chan struct{}, 1)}
+	startWorkers(t, restarted)
+	await(t, "sending committed reply", func() bool { return p.text("chat") == "сохранено" })
+	if requests.Load() != 1 || scalar(t, restarted, "SELECT count(*) FROM credit_entries WHERE kind='ai'") != 1 {
+		t.Fatal("restart repeated generation or the charge")
+	}
+}
+
+func TestFailedGenerationRecordsCostWithoutCharging(t *testing.T) {
+	var p testPlatform
+	var calls atomic.Int32
+	a, server := testApp(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		fmt.Fprint(w, `{"response":{"status":"incomplete","output":[]},"cost_usd":0.00001}`)
+	}, p.serve)
+	sendEvent(t, server, event{EventID: "one", ChatID: "chat", UserID: "user", Text: "one"})
+	for range 3 {
+		if err := a.runChat(context.Background(), "1"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.db.Exec("UPDATE chats SET retry_at=0"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.runChat(context.Background(), "1"); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 3 ||
+		scalar(t, a, "SELECT sum(delta) FROM credit_entries") != 1000 ||
+		scalar(t, a, "SELECT sum(cost_nano) FROM credit_entries WHERE kind='ai_failed'") != 30000 ||
+		scalar(t, a, "SELECT count(*) FROM messenger_outbox WHERE json_extract(CAST(body AS TEXT),'$.text')=?", aiUnavailable) != 1 {
+		t.Fatal("generation failure exceeded retry limit, charged credits or missed the error message")
+	}
+}
+
+func TestReceiptFailureStopsAfterThreeAttempts(t *testing.T) {
+	var p testPlatform
+	var calls atomic.Int32
+	a, server := testApp(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/receipts" {
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+		calls.Add(1)
+		w.WriteHeader(504)
+		fmt.Fprint(w, `{"error":"outcome_unknown"}`)
+	}, p.serve)
+	sendEvent(t, server, event{EventID: "start", ChatID: "chat", UserID: "user", Text: "/start"})
+	if _, err := a.db.Exec(`INSERT INTO orders(id,source_event_id,chat_id,user_id,credits,amount_kopecks,status,created_at)
+		SELECT 'order','click',id,user_id,1000,1900,'pending',? FROM chats`, now()); err != nil {
+		t.Fatal(err)
+	}
+	raw := `{"idempotency_key":"order","payment":{"id":"payment","status":"succeeded","paid":true,
+		"test":false,"captured_at":"2026-12-07T12:00:00Z","amount":{"value":"19.00","currency":"RUB"}}}`
+	post(t, server.URL+"/v1/events/payment", "application/json", strings.NewReader(raw), 204)
+	for range 4 {
+		if err := a.runOrder(context.Background(), "order"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.db.Exec("UPDATE orders SET retry_at=0"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if calls.Load() != 3 ||
+		scalar(t, a, "SELECT count(*) FROM orders WHERE status='paid' AND receipt_status='failed'") != 1 ||
+		scalar(t, a, "SELECT sum(delta) FROM credit_entries") != 2000 {
+		t.Fatal("receipt retry limit or completed credit was lost")
+	}
+}
+
+func TestCleanupScopesDialogNumberToChat(t *testing.T) {
+	var p testPlatform
+	a, server := testApp(t, p.serve, p.serve)
+	sendEvent(t, server, event{EventID: "a", ChatID: "a", UserID: "a", Text: "one"})
+	sendEvent(t, server, event{EventID: "b", ChatID: "b", UserID: "b", Text: "two"})
+	old := time.Now().Add(-31 * 24 * time.Hour).UnixMilli()
+	statements := []struct {
+		query string
+		args  []any
+	}{
+		{"UPDATE dialogs SET closed_at=? WHERE chat_id=1", []any{old}},
+		{"INSERT INTO dialogs(chat_id,dialog_no,created_at) VALUES(1,2,?)", []any{now()}},
+		{"UPDATE chats SET dialog_no=2 WHERE id=1", nil},
+		{`INSERT INTO ai_input(chat_id,dialog_no,role,state,created_at) VALUES
+			(1,1,'user','in_history',?),(1,2,'user','in_history',?),(2,1,'user','in_history',?)`, []any{old, old, old}},
+		{"UPDATE messenger_inbox SET received_at=?", []any{old}},
+	}
+	for _, statement := range statements {
+		if _, err := a.db.Exec(statement.query, statement.args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.cleanup(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if scalar(t, a, "SELECT count(*) FROM ai_input") != 2 ||
+		scalar(t, a, "SELECT count(*) FROM ai_input WHERE chat_id=2 AND dialog_no=1") != 1 ||
+		scalar(t, a, "SELECT count(*) FROM messenger_inbox") != 0 ||
+		scalar(t, a, "SELECT count(*) FROM credit_entries") != 2 {
+		t.Fatal("cleanup removed live history or did not prune the expired dialog and raw inbox")
+	}
+}

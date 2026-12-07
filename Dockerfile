@@ -4,7 +4,7 @@ WORKDIR /src
 
 RUN apk add --no-cache ca-certificates
 
-COPY src/go.mod ./
+COPY src/go.mod src/go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod \
     go mod download
 

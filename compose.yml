@@ -8,6 +8,10 @@ services:
     image: shura-ai:${VERSION:-dev}
     environment:
       SHURA_DB_PATH: /data/shura-ai.sqlite
+      SHOP_ENABLED: ${SHOP_ENABLED:-1}
+      SHOW_CREDITS: ${SHOW_CREDITS:-true}
+      SHOW_TRANSCRIPTION: ${SHOW_TRANSCRIPTION:-true}
+      SHURA_AI_CONCURRENCY: ${SHURA_AI_CONCURRENCY:-4}
       MAX_GATEWAY_URL: http://max-gateway:8080
       OPENAI_GATEWAY_URL: http://openai-gateway:8080
       YOOKASSA_GATEWAY_URL: http://yookassa-gateway:8080
@@ -45,7 +49,7 @@ services:
       MESSENGER_CALLBACK_URL: http://shura-ai:8080/v1/events/messenger
       CALLBACK_RETENTION: "24h"
       SEND_RETENTION: "24h"
-      DEBUG_LOGS: "true"
+      DEBUG_LOGS: "false"
     volumes:
       - ./data:/data
 
