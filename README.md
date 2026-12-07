@@ -2,7 +2,7 @@
 
 Шура 💜 — хитрая цифровая девчонка на базе ChatGPT, живущая в мессенджере MAX. Поможет разобраться с чем угодно, подкинет неожиданную идею и иногда подколет. Ну, разберёмся!
 
-![Banner](docs/artwork/banner2.jpg)
+![Шура — ИИ-помощница](docs/artwork/banner3.avif)
 
 ![Latest Release](https://img.shields.io/github/v/release/TupiNUMBooR/shura-ai)
 ![Release Date](https://img.shields.io/github/release-date/TupiNUMBooR/shura-ai)
