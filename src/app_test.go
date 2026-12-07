@@ -365,9 +365,9 @@ func TestMissingHistoryImage(t *testing.T) {
 	mp := multipart.NewWriter(&body)
 	_ = mp.WriteField("event", `{"type":"message_received","gateway_id":"max-main","event_id":"picture",
 		"chat_id":"chat","user_id":"user","chat_type":"dialog","message_id":"picture",
-		"attachments":[{"part":"file_1","filename":"photo.png","content_type":"image/png"}]}`)
-	file, _ := mp.CreateFormFile("file_1", "photo.png")
-	_, _ = file.Write([]byte("png"))
+		"attachments":[{"part":"file_1","filename":"photo","content_type":"application/octet-stream"}]}`)
+	file, _ := mp.CreateFormFile("file_1", "photo")
+	_, _ = file.Write(testPNG(t))
 	_ = mp.Close()
 	post(t, server.URL+"/v1/events/messenger", mp.FormDataContentType(), bytes.NewReader(body.Bytes()), 204)
 	await(t, "image response", func() bool { return p.text("chat") == "вижу" })
@@ -379,6 +379,50 @@ func TestMissingHistoryImage(t *testing.T) {
 	await(t, "image-free retry", func() bool { return p.text("chat") == "вижу|помню текст" })
 	if queries.Load() != 3 {
 		t.Fatalf("got %d generations, want 3", queries.Load())
+	}
+}
+
+func TestRejectedImageRetriesWithCaption(t *testing.T) {
+	var p testPlatform
+	var responses atomic.Int32
+	a, server := testApp(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/files":
+			fmt.Fprint(w, `{"response":{"id":"file-rejected"}}`)
+		case "/v1/responses":
+			raw, _ := io.ReadAll(r.Body)
+			if !bytes.Contains(raw, []byte("KEEP_CAPTION")) {
+				t.Error("caption missing from request")
+			}
+			if responses.Add(1) == 1 {
+				if !bytes.Contains(raw, []byte("file-rejected")) {
+					t.Error("initial request did not include image")
+				}
+				w.WriteHeader(http.StatusBadRequest)
+				fmt.Fprint(w, `{"error":{"param":"input","message":"Invalid input: Expected image type to be a supported format: .jpeg, .jpg, .png, .gif, .webp but got none."}}`)
+				return
+			}
+			if bytes.Contains(raw, []byte("file-rejected")) {
+				t.Error("retry still included the rejected image")
+			}
+			aiResponse(w, "ответ на подпись", "0")
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}, p.serve)
+	startWorkers(t, a)
+	var body bytes.Buffer
+	mp := multipart.NewWriter(&body)
+	_ = mp.WriteField("event", `{"type":"message_received","gateway_id":"max-main","event_id":"picture",
+		"chat_id":"chat","user_id":"user","chat_type":"dialog","message_id":"picture","text":"KEEP_CAPTION",
+		"attachments":[{"part":"file_1","filename":"photo.png","content_type":"image/png"}]}`)
+	file, _ := mp.CreateFormFile("file_1", "photo.png")
+	_, _ = file.Write(testPNG(t))
+	_ = mp.Close()
+	post(t, server.URL+"/v1/events/messenger", mp.FormDataContentType(), bytes.NewReader(body.Bytes()), 204)
+	await(t, "reply without the rejected image", func() bool { return p.text("chat") == "ответ на подпись" })
+	if responses.Load() != 2 {
+		t.Fatalf("got %d Responses calls, want 2", responses.Load())
 	}
 }
 

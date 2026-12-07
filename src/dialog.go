@@ -29,6 +29,7 @@ type preparation struct {
 	Text        string       `json:"text"`
 	Attachments []attachment `json:"attachments"`
 	Images      []imageFile  `json:"images,omitempty"`
+	Transcripts int          `json:"transcripts,omitempty"`
 	Next        int          `json:"next"`
 	Failures    int          `json:"failures"`
 	Seen        bool         `json:"seen"`

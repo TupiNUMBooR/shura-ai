@@ -44,9 +44,12 @@ func paidCost(result openAIResult, where string) int64 {
 	return int64(math.Round(*result.Cost * float64(nanoUSD)))
 }
 
-func fileUse(file attachment) string {
+func fileUse(file attachment, payload []byte) string {
+	if strings.HasPrefix(imageType(payload), "image/") {
+		return "image"
+	}
 	switch strings.ToLower(filepath.Ext(file.Filename)) {
-	case ".jpg", ".jpeg", ".png", ".webp", ".gif":
+	case ".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".bmp", ".tif", ".tiff":
 		return "image"
 	case ".ogg", ".m4a", ".mp3", ".mp4", ".mpeg", ".mpga", ".wav", ".webm", ".flac":
 		return "audio"
@@ -62,14 +65,13 @@ func fileUse(file attachment) string {
 
 func (a *app) prepareFile(ctx context.Context, c chatState, id, source int64, prep preparation) (bool, error) {
 	file := prep.Attachments[prep.Next]
-	use := fileUse(file)
 	var fileData string
 	err := a.db.QueryRowContext(ctx, `SELECT part.value FROM messenger_inbox i,
 		json_each(i.files_json) part WHERE i.id=? AND part.key=?`, source, file.Part).Scan(&fileData)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, err
 	}
-	if use == "" || errors.Is(err, sql.ErrNoRows) {
+	if errors.Is(err, sql.ErrNoRows) {
 		logger.Error("Skip attachment chat=%s inbox=%d part=%s (type=%s, err=%v)", c.external, source, file.Part, file.ContentType, err)
 		prep.Next++
 		prep.Failures = 0
@@ -78,6 +80,13 @@ func (a *app) prepareFile(ctx context.Context, c chatState, id, source int64, pr
 	payload, err := base64.StdEncoding.DecodeString(fileData)
 	if err != nil {
 		return false, err
+	}
+	use := fileUse(file, payload)
+	if use == "" {
+		logger.Error("Skip unsupported attachment chat=%s inbox=%d part=%s type=%s", c.external, source, file.Part, file.ContentType)
+		prep.Next++
+		prep.Failures = 0
+		return true, a.savePreparation(ctx, id, prep, 0, "")
 	}
 	select {
 	case a.aiSlots <- struct{}{}:
@@ -88,6 +97,15 @@ func (a *app) prepareFile(ctx context.Context, c chatState, id, source int64, pr
 	pending, err := a.hasIncoming(ctx, c.id)
 	if err != nil || pending {
 		return pending, err
+	}
+	if use == "image" {
+		file, err = normalizeVisionImage(file, payload)
+		if err != nil {
+			logger.Error("Skip image chat=%s inbox=%d part=%s: %v", c.external, source, file.Part, err)
+			prep.Next++
+			prep.Failures = 0
+			return true, a.savePreparation(ctx, id, prep, 0, "")
+		}
 	}
 	result, callErr := a.postFile(ctx, use, file, payload)
 	if ctx.Err() != nil {
@@ -127,6 +145,7 @@ func (a *app) prepareFile(ctx context.Context, c chatState, id, source int64, pr
 		if callErr == nil {
 			transcript = strings.TrimSpace(*transcribed.Text)
 			if transcript != "" {
+				prep.Transcripts++
 				if prep.Text != "" {
 					prep.Text += "\n"
 				}
@@ -222,11 +241,14 @@ type historyRow struct {
 }
 
 type aiRequest struct {
-	body     []byte
-	rows     []historyRow
-	images   map[string]bool
-	last     int64
-	prepCost int64
+	body           []byte
+	rows           []historyRow
+	images         map[string]bool
+	last           int64
+	prepCost       int64
+	messages       int
+	newMessages    int
+	newAttachments int
 }
 
 func (a *app) buildAIRequest(ctx context.Context, c chatState) (aiRequest, error) {
@@ -265,11 +287,14 @@ func (a *app) buildAIRequest(ctx context.Context, c chatState) (aiRequest, error
 					contextChanged = true
 				}
 			}
-			items, err := filterImages(row.items, row.images, result.images)
+			items, imageCount, err := filterImages(row.items, row.images, result.images)
 			if err != nil {
 				return result, err
 			}
 			row.items = items
+			if row.state == "ready" && len(items) > 0 {
+				result.newAttachments += imageCount + prep.Transcripts
+			}
 		}
 		if row.state == "ready" {
 			result.prepCost += row.cost
@@ -297,6 +322,14 @@ func (a *app) buildAIRequest(ctx context.Context, c chatState) (aiRequest, error
 				if header.Type == "reasoning" && (contextChanged || header.Encrypted == "") {
 					continue
 				}
+				if header.Type == "message" {
+					result.messages++
+				}
+			} else {
+				result.messages++
+				if row.state == "ready" {
+					result.newMessages++
+				}
 			}
 			items = append(items, item)
 		}
@@ -315,10 +348,11 @@ func (a *app) buildAIRequest(ctx context.Context, c chatState) (aiRequest, error
 	return result, err
 }
 
-func filterImages(items []json.RawMessage, images []imageFile, used map[string]bool) ([]json.RawMessage, error) {
+func filterImages(items []json.RawMessage, images []imageFile, used map[string]bool) ([]json.RawMessage, int, error) {
 	if len(images) == 0 {
-		return items, nil
+		return items, 0, nil
 	}
+	count := 0
 	expired := make(map[string]bool, len(images))
 	for _, image := range images {
 		expired[image.ID] = image.ExpiresAt <= time.Now().Unix()
@@ -330,7 +364,7 @@ func filterImages(items []json.RawMessage, images []imageFile, used map[string]b
 			Content json.RawMessage `json:"content"`
 		}
 		if err := json.Unmarshal(item, &message); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		var parts []json.RawMessage
 		if len(message.Content) == 0 || message.Content[0] != '[' {
@@ -338,7 +372,7 @@ func filterImages(items []json.RawMessage, images []imageFile, used map[string]b
 			continue
 		}
 		if err := json.Unmarshal(message.Content, &parts); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		available := parts[:0]
 		for _, part := range parts {
@@ -348,23 +382,24 @@ func filterImages(items []json.RawMessage, images []imageFile, used map[string]b
 				Detail string `json:"detail"`
 			}
 			if err := json.Unmarshal(part, &p); err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			if p.Type == "input_image" {
 				if expired[p.File] {
 					continue
 				}
 				used[p.File] = true
+				count++
 				if p.Detail == "" {
 					var image map[string]json.RawMessage
 					if err := json.Unmarshal(part, &image); err != nil {
-						return nil, err
+						return nil, 0, err
 					}
 					image["detail"] = json.RawMessage(`"auto"`)
 					var err error
 					part, err = json.Marshal(image)
 					if err != nil {
-						return nil, err
+						return nil, 0, err
 					}
 				}
 			}
@@ -373,12 +408,12 @@ func filterImages(items []json.RawMessage, images []imageFile, used map[string]b
 		if len(available) > 0 {
 			raw, err := json.Marshal(map[string]any{"role": message.Role, "content": available})
 			if err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			filtered = append(filtered, raw)
 		}
 	}
-	return filtered, nil
+	return filtered, count, nil
 }
 
 func (a *app) generate(ctx context.Context, c chatState) (bool, error) {
@@ -415,7 +450,8 @@ func (a *app) generate(ctx context.Context, c chatState) (bool, error) {
 	if err != nil || count == 0 {
 		return err == nil, err
 	}
-	logger.Info("AI %d started chat=%s", request.last, c.external)
+	logger.Info("AI %d started chat=%s messages_total=%d messages_new=%d attachments_new=%d",
+		request.last, c.external, request.messages, request.newMessages, request.newAttachments)
 	typing, stop := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
@@ -539,6 +575,9 @@ func readAIOutput(raw []byte) ([]json.RawMessage, string, error) {
 
 func badImage(raw []byte) bool {
 	body := strings.ToLower(string(raw))
+	if strings.Contains(body, "expected image type to be a supported format") {
+		return true
+	}
 	for _, code := range []string{"image_file_not_found", "file_not_found", "invalid_image",
 		"image_parse_error", "expired_file", "unrecognized_file_id", "unsupported_image", "image_too_large"} {
 		if strings.Contains(body, code) {
