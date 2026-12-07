@@ -1,9 +1,11 @@
 # compose.yml
 services:
   shura-ai:
-    image: python:3.13-slim
-    # Keep the development container idle until the application has an entrypoint.
-    command: ["sleep", "infinity"]
+    build:
+      context: .
+      args:
+        VERSION: ${VERSION:-dev}
+    image: shura-ai:${VERSION:-dev}
     environment:
       SHURA_DB_PATH: /data/shura-ai.sqlite
       MAX_GATEWAY_URL: http://max-gateway:8080
@@ -12,6 +14,23 @@ services:
       NPD_GATEWAY_URL: http://npd-gateway:8080
     volumes:
       - ./data:/data
+
+  docker-logs-to-max:
+    build:
+      context: ../docker-logs-to-max
+      args:
+        VERSION: ${VERSION:-dev}
+    image: docker-logs-to-max:${VERSION:-dev}
+    restart: unless-stopped
+    environment:
+      MAX_BOT_TOKEN: ${MAX_BOT_TOKEN}
+      MAX_DEBUG_CHAT_ID: ${MAX_DEBUG_CHAT_ID}
+      MAX_ALERT_CHAT_ID: ${MAX_ALERT_CHAT_ID}
+      LOG_BATCH_SECONDS: 60
+      CONTEXT_BEFORE_LINES: 10
+      INCIDENT_DELAY_SECONDS: 1
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
 
   max-gateway:
     build:
@@ -23,7 +42,7 @@ services:
     environment:
       MAX_BOT_TOKEN: ${MAX_BOT_TOKEN}
       GATEWAY_ID: max-main
-      MESSENGER_CALLBACK_URL: http://shura:8080/v1/events/messenger
+      MESSENGER_CALLBACK_URL: http://shura-ai:8080/v1/events/messenger
       CALLBACK_RETENTION: "24h"
       SEND_RETENTION: "24h"
       DEBUG_LOGS: "true"
@@ -77,7 +96,7 @@ services:
       YOOKASSA_SHOP_ID: ${YOOKASSA_SHOP_ID}
       YOOKASSA_SECRET_KEY: ${YOOKASSA_SECRET_KEY}
       YOOKASSA_RETURN_URL: ${MAX_PAYMENT_RETURN_URL}
-      YOOKASSA_CALLBACK_URL: http://shura:8080/v1/events/payment
+      YOOKASSA_CALLBACK_URL: http://shura-ai:8080/v1/events/payment
     volumes:
       - ./data:/data
 
@@ -94,20 +113,3 @@ services:
       NPD_DEVICE_ID: ${NPD_DEVICE_ID}
       NPD_PASSWORD: ${NPD_PASSWORD}
       NPD_PAYMENT_TYPE: ${NPD_PAYMENT_TYPE:-WIRE}
-
-  ms-logs:
-    build:
-      context: ./ms-logs
-      args:
-        VERSION: ${VERSION:-dev}
-    image: shura-ms-logs:${VERSION:-dev}
-    restart: unless-stopped
-    environment:
-      MAX_BOT_TOKEN: ${MAX_BOT_TOKEN}
-      MAX_DEBUG_CHAT_ID: ${MAX_DEBUG_CHAT_ID}
-      MAX_ALERT_CHAT_ID: ${MAX_ALERT_CHAT_ID}
-      LOG_BATCH_SECONDS: 60
-      CONTEXT_BEFORE_LINES: 10
-      INCIDENT_DELAY_SECONDS: 1
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
