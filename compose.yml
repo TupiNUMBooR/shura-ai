@@ -78,7 +78,6 @@ services:
       VPN_TYPE: openvpn
       OPENVPN_CUSTOM_CONFIG: /vpn/client.ovpn
       LOG_LEVEL: "warn"
-      # OPENVPN_VERBOSITY: "0"
       FIREWALL_INPUT_PORTS: "8080"
     networks:
       default:
@@ -95,7 +94,7 @@ services:
     environment:
       YOOKASSA_SHOP_ID: ${YOOKASSA_SHOP_ID}
       YOOKASSA_SECRET_KEY: ${YOOKASSA_SECRET_KEY}
-      YOOKASSA_RETURN_URL: ${MAX_PAYMENT_RETURN_URL}
+      YOOKASSA_RETURN_URL: https://web.max.ru/829005994
       YOOKASSA_CALLBACK_URL: http://shura-ai:8080/v1/events/payment
     volumes:
       - ./data:/data
@@ -107,9 +106,7 @@ services:
         VERSION: ${VERSION:-dev}
     image: npd-gateway:${VERSION:-dev}
     restart: unless-stopped
-    stop_grace_period: 50s
     environment:
+      NPD_DEVICE_ID: 000000000000000000002
       NPD_INN: ${NPD_INN}
-      NPD_DEVICE_ID: ${NPD_DEVICE_ID}
       NPD_PASSWORD: ${NPD_PASSWORD}
-      NPD_PAYMENT_TYPE: ${NPD_PAYMENT_TYPE:-WIRE}
