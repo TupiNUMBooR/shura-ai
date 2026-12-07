@@ -1,61 +1,113 @@
 # compose.yml
 services:
-
-  ms-max:
-    build:
-      context: ./ms-max
-      args:
-        VERSION: "${VERSION:-dev}"
-    image: shura-ms-max:${VERSION:-dev}
-    user: "${USER_ID:-0}:${GROUP_ID:-0}"
-    env_file:
-      - .env
-    volumes:
-      - ./db/max:/db
-    restart: unless-stopped
-
-  ms-openai:
-    build:
-      context: ./ms-openai
-      args:
-        VERSION: "${VERSION:-dev}"
-    image: shura-ms-openai:${VERSION:-dev}
-    user: "${USER_ID:-0}:${GROUP_ID:-0}"
+  shura-ai:
+    image: python:3.13-slim
+    # Keep the development container idle until the application has an entrypoint.
+    command: ["sleep", "infinity"]
     environment:
-      CREDITS_PER_USD: 100000
-      SHOW_CREDITS: "true"
-      SHOW_TRANSCRIPTION: "true"
-    env_file:
-      - .env
+      SHURA_DB_PATH: /data/shura-ai.sqlite
+      MAX_GATEWAY_URL: http://max-gateway:8080
+      OPENAI_GATEWAY_URL: http://openai-gateway:8080
+      YOOKASSA_GATEWAY_URL: http://yookassa-gateway:8080
+      NPD_GATEWAY_URL: http://npd-gateway:8080
     volumes:
-      - ./db:/db
+      - ./data:/data
+
+  max-gateway:
+    build:
+      context: ../max-gateway
+      args:
+        VERSION: ${VERSION:-dev}
+    image: max-gateway:${VERSION:-dev}
     restart: unless-stopped
+    environment:
+      MAX_BOT_TOKEN: ${MAX_BOT_TOKEN}
+      GATEWAY_ID: max-main
+      MESSENGER_CALLBACK_URL: http://shura:8080/v1/events/messenger
+      CALLBACK_RETENTION: "24h"
+      SEND_RETENTION: "24h"
+      DEBUG_LOGS: "true"
+    volumes:
+      - ./data:/data
+
+  openai-gateway:
+    build:
+      context: ../openai-gateway
+      args:
+        VERSION: ${VERSION:-dev}
+    image: openai-gateway:${VERSION:-dev}
+    restart: unless-stopped
+    environment:
+      OPENAI_API_KEY: ${OPENAI_API_KEY}
+      DEBUG_LOGS: "true"
+    network_mode: "service:vpn"
+    depends_on:
+      vpn:
+        condition: service_healthy
+
+  vpn:
+    image: qmcgaw/gluetun:latest
+    restart: unless-stopped
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    volumes:
+      - ./data:/vpn:ro
+    environment:
+      VPN_SERVICE_PROVIDER: custom
+      VPN_TYPE: openvpn
+      OPENVPN_CUSTOM_CONFIG: /vpn/client.ovpn
+      LOG_LEVEL: "warn"
+      # OPENVPN_VERBOSITY: "0"
+      FIREWALL_INPUT_PORTS: "8080"
+    networks:
+      default:
+        aliases:
+          - openai-gateway
+
+  yookassa-gateway:
+    build:
+      context: ../yookassa-gateway
+      args:
+        VERSION: ${VERSION:-dev}
+    image: yookassa-gateway:${VERSION:-dev}
+    restart: unless-stopped
+    environment:
+      YOOKASSA_SHOP_ID: ${YOOKASSA_SHOP_ID}
+      YOOKASSA_SECRET_KEY: ${YOOKASSA_SECRET_KEY}
+      YOOKASSA_RETURN_URL: ${MAX_PAYMENT_RETURN_URL}
+      YOOKASSA_CALLBACK_URL: http://shura:8080/v1/events/payment
+    volumes:
+      - ./data:/data
+
+  npd-gateway:
+    build:
+      context: ../npd-gateway
+      args:
+        VERSION: ${VERSION:-dev}
+    image: npd-gateway:${VERSION:-dev}
+    restart: unless-stopped
+    stop_grace_period: 50s
+    environment:
+      NPD_INN: ${NPD_INN}
+      NPD_DEVICE_ID: ${NPD_DEVICE_ID}
+      NPD_PASSWORD: ${NPD_PASSWORD}
+      NPD_PAYMENT_TYPE: ${NPD_PAYMENT_TYPE:-WIRE}
 
   ms-logs:
     build:
       context: ./ms-logs
       args:
-        VERSION: "${VERSION:-dev}"
+        VERSION: ${VERSION:-dev}
     image: shura-ms-logs:${VERSION:-dev}
-    env_file:
-      - .env
+    restart: unless-stopped
     environment:
+      MAX_BOT_TOKEN: ${MAX_BOT_TOKEN}
+      MAX_DEBUG_CHAT_ID: ${MAX_DEBUG_CHAT_ID}
+      MAX_ALERT_CHAT_ID: ${MAX_ALERT_CHAT_ID}
       LOG_BATCH_SECONDS: 60
       CONTEXT_BEFORE_LINES: 10
       INCIDENT_DELAY_SECONDS: 1
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
-    restart: unless-stopped
-
-  ms-yookassa:
-    build:
-      context: ./ms-yookassa
-      args:
-        VERSION: "${VERSION:-dev}"
-    image: shura-ms-yookassa:${VERSION:-dev}
-    user: "${USER_ID:-0}:${GROUP_ID:-0}"
-    env_file:
-      - .env
-    volumes:
-      - ./db:/db
-    restart: unless-stopped

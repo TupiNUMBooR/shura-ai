@@ -11,7 +11,7 @@
 
 ## Runtime
 .env
-db/
+data/
 
 ## User files
 user/
