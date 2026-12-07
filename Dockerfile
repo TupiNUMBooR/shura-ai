@@ -1,7 +1,29 @@
 # Dockerfile
-FROM python:3.13-slim
+FROM golang:1.27-alpine AS build
+WORKDIR /src
+
+RUN apk add --no-cache ca-certificates
+
+COPY src/go.mod ./
+RUN --mount=type=cache,target=/go/pkg/mod \
+    go mod download
+
+COPY src/ ./
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    go test -mod=readonly ./...
 
 ARG VERSION=dev
-ENV VERSION=$VERSION
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    mkdir -p /out/etc/ssl/certs && \
+    cp /etc/ssl/certs/ca-certificates.crt /out/etc/ssl/certs/ && \
+    CGO_ENABLED=0 go build -mod=readonly -trimpath \
+    -ldflags="-s -w -X=main.version=${VERSION:?}" -o /out/server .
 
-CMD ["sleep", "infinity"]
+COPY LICENSE /out/
+
+FROM scratch
+COPY --from=build /out/ /
+EXPOSE 8080
+ENTRYPOINT ["/server"]
