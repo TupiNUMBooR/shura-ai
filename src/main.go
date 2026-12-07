@@ -20,10 +20,10 @@ import (
 var version = "dev"
 
 type config struct {
-	messenger, openAI, yookassa, npd string
-	gatewayID, dbPath                string
-	shop, showCredits                bool
-	creditsPerUSD, contextBytes      int64
+	messenger, openAI, yookassa, npd            string
+	gatewayID, dbPath                           string
+	shop, showCredits                           bool
+	welcomeCredits, creditsPerUSD, contextBytes int64
 }
 
 type app struct {
@@ -42,9 +42,9 @@ func env(name, fallback string) string {
 	return fallback
 }
 
-func positiveEnv(name string, fallback int64, max int64) (int64, error) {
+func boundedEnv(name string, fallback, min, max int64) (int64, error) {
 	value, err := strconv.ParseInt(env(name, strconv.FormatInt(fallback, 10)), 10, 64)
-	if err != nil || value < 1 || value > max {
+	if err != nil || value < min || value > max {
 		return 0, fmt.Errorf("invalid %s", name)
 	}
 	return value, nil
@@ -69,16 +69,20 @@ func run() error {
 		showCredits: os.Getenv("SHOW_CREDITS") == "true",
 	}
 	var err error
-	cfg.creditsPerUSD, err = positiveEnv("CREDITS_PER_USD", 100000, 1000000000)
+	cfg.welcomeCredits, err = boundedEnv("WELCOME_CREDITS", 1000, 0, 1000000000)
 	if err != nil {
 		return err
 	}
-	cfg.contextBytes, err = positiveEnv("CONTEXT_TOKENS", 128000, 2000000)
+	cfg.creditsPerUSD, err = boundedEnv("CREDITS_PER_USD", 100000, 1, 1000000000)
+	if err != nil {
+		return err
+	}
+	cfg.contextBytes, err = boundedEnv("CONTEXT_TOKENS", 128000, 1, 2000000)
 	if err != nil {
 		return err
 	}
 	cfg.contextBytes *= 2
-	parallel, err := positiveEnv("SHURA_AI_CONCURRENCY", 4, 100)
+	parallel, err := boundedEnv("SHURA_AI_CONCURRENCY", 4, 1, 100)
 	if err != nil {
 		return err
 	}

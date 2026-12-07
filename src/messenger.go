@@ -152,7 +152,7 @@ func (a *app) receiveMessenger(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case e.Type == "message_received" && e.UserID != "" &&
 			(e.ChatType == "dialog" || e.ChatType == ""):
-			chat, err := ensureChat(tx, e)
+			chat, err := a.ensureChat(tx, e)
 			if err != nil {
 				return err
 			}
@@ -189,7 +189,7 @@ func (a *app) receiveMessenger(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func ensureChat(tx *sql.Tx, e event) (int64, error) {
+func (a *app) ensureChat(tx *sql.Tx, e event) (int64, error) {
 	var chat, owner int64
 	var ownerExternal string
 	err := tx.QueryRow(`SELECT c.id,u.external_id FROM chats c JOIN users u ON u.id=c.user_id
@@ -209,7 +209,8 @@ func ensureChat(tx *sql.Tx, e event) (int64, error) {
 		return 0, err
 	}
 	if _, err := tx.Exec(`INSERT INTO credit_entries(user_id,kind,source_key,delta,created_at)
-		VALUES(?,'welcome',?,1000,?) ON CONFLICT(kind,source_key) DO NOTHING`, owner, strconv.FormatInt(owner, 10), now()); err != nil {
+		VALUES(?,'welcome',?,?,?) ON CONFLICT(kind,source_key) DO NOTHING`,
+		owner, strconv.FormatInt(owner, 10), a.cfg.welcomeCredits, now()); err != nil {
 		return 0, err
 	}
 	if err := tx.QueryRow(`INSERT INTO chats(gateway_id,external_id,user_id,created_at)

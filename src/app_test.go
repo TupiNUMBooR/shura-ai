@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -76,7 +77,8 @@ func testApp(t *testing.T, gateway http.HandlerFunc, platform http.HandlerFunc) 
 	a := &app{
 		packages: packages,
 		cfg: config{gatewayID: "max-main", messenger: messenger.URL, openAI: upstream.URL,
-			yookassa: upstream.URL, npd: upstream.URL, shop: true, creditsPerUSD: 100000, contextBytes: 256000},
+			yookassa: upstream.URL, npd: upstream.URL, shop: true, welcomeCredits: 1000,
+			creditsPerUSD: 100000, contextBytes: 256000},
 		db: db, client: http.DefaultClient, aiSlots: make(chan struct{}, 4), wake: make(chan struct{}, 1),
 	}
 	server := httptest.NewServer(a.routes())
@@ -147,6 +149,31 @@ func scalar(t *testing.T, a *app, query string, args ...any) int64 {
 		t.Fatal(err)
 	}
 	return value
+}
+
+func TestWelcomeCreditsApplyOncePerUser(t *testing.T) {
+	var p testPlatform
+	a, _ := testApp(t, p.serve, p.serve)
+	createChat := func(user, chat string) {
+		t.Helper()
+		if err := a.transact(t.Context(), func(tx *sql.Tx) error {
+			_, err := a.ensureChat(tx, event{GatewayID: a.cfg.gatewayID, UserID: user, ChatID: chat})
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.cfg.welcomeCredits = 0
+	createChat("first", "chat-1")
+	a.cfg.welcomeCredits = 2500
+	createChat("first", "chat-2")
+	createChat("second", "chat-3")
+	if first := scalar(t, a, "SELECT sum(delta) FROM credit_entries WHERE user_id=1"); first != 0 {
+		t.Fatalf("existing user received a second welcome grant: %d", first)
+	}
+	if second := scalar(t, a, "SELECT sum(delta) FROM credit_entries WHERE user_id=2"); second != 2500 {
+		t.Fatalf("new user received %d credits, want 2500", second)
+	}
 }
 
 func TestMultipartAndNullCost(t *testing.T) {
