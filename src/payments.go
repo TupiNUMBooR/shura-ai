@@ -335,15 +335,15 @@ func (a *app) issueReceipt(ctx context.Context, order orderWork) error {
 		raw, _, err = a.request(ctx, 55*time.Second, a.cfg.npd, "/v1/receipts", "",
 			"application/json", bytes.NewReader(body))
 	}
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
 	var receipt struct {
 		ID  string `json:"id"`
 		URL string `json:"url"`
 	}
 	_ = json.Unmarshal(raw, &receipt)
 	if receipt.ID == "" {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		logger.Error("Receipt order=%s payment=%s attempt=%d: no ID (error=%v)", order.id, payment.ID, attempt, err)
 		status := "pending"
 		if attempt >= 3 {
@@ -353,7 +353,9 @@ func (a *app) issueReceipt(ctx context.Context, order orderWork) error {
 			status, raw, now()+retryDelay(attempt), order.id)
 		return err
 	}
-	err = a.transact(ctx, func(tx *sql.Tx) error {
+	save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	err = a.transact(save, func(tx *sql.Tx) error {
 		if _, err := tx.Exec("UPDATE orders SET receipt_status='issued',receipt_json=? WHERE id=?", raw, order.id); err != nil {
 			return err
 		}

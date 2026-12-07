@@ -12,7 +12,6 @@ import (
 	"math"
 	"mime"
 	"mime/multipart"
-	"net/http"
 	"net/textproto"
 	"path/filepath"
 	"strings"
@@ -45,25 +44,6 @@ func paidCost(result openAIResult, where string) int64 {
 	return int64(math.Round(*result.Cost * float64(nanoUSD)))
 }
 
-func fileUse(file attachment, payload []byte) string {
-	if strings.HasPrefix(imageType(payload), "image/") {
-		return "image"
-	}
-	switch strings.ToLower(filepath.Ext(file.Filename)) {
-	case ".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".bmp", ".tif", ".tiff":
-		return "image"
-	case ".ogg", ".m4a", ".mp3", ".mp4", ".mpeg", ".mpga", ".wav", ".webm", ".flac":
-		return "audio"
-	}
-	if strings.HasPrefix(file.ContentType, "image/") {
-		return "image"
-	}
-	if strings.HasPrefix(file.ContentType, "audio/") {
-		return "audio"
-	}
-	return ""
-}
-
 func (a *app) prepareFile(ctx context.Context, c chatState, id, source int64, prep preparation) (bool, error) {
 	file := prep.Attachments[prep.Next]
 	var fileData string
@@ -76,23 +56,18 @@ func (a *app) prepareFile(ctx context.Context, c chatState, id, source int64, pr
 		logger.Error("Skip attachment chat=%s inbox=%d part=%s (type=%s, err=%v)", c.external, source, file.Part, file.ContentType, err)
 		prep.Next++
 		prep.Failures = 0
-		return true, a.savePreparation(ctx, id, prep, 0, "")
+		return true, a.savePreparation(ctx, id, prep, 0, "", file.Part)
 	}
 	payload, err := base64.StdEncoding.DecodeString(fileData)
 	if err != nil {
 		return false, err
 	}
-	media, _, _ := mime.ParseMediaType(file.ContentType)
-	if media == "application/ogg" || media == "audio/ogg" || http.DetectContentType(payload) == "application/ogg" {
-		file.Filename = "audio.ogg"
-		file.ContentType = "audio/ogg"
-	}
-	use := fileUse(file, payload)
-	if use == "" {
-		logger.Error("Skip unsupported attachment chat=%s inbox=%d part=%s type=%s", c.external, source, file.Part, file.ContentType)
+	file, use, err := prepareAttachment(file, payload)
+	if err != nil {
+		logger.Error("Skip attachment chat=%s inbox=%d part=%s: %v", c.external, source, file.Part, err)
 		prep.Next++
 		prep.Failures = 0
-		return true, a.savePreparation(ctx, id, prep, 0, "")
+		return true, a.savePreparation(ctx, id, prep, 0, "", file.Part)
 	}
 	select {
 	case a.aiSlots <- struct{}{}:
@@ -104,19 +79,12 @@ func (a *app) prepareFile(ctx context.Context, c chatState, id, source int64, pr
 	if err != nil || pending {
 		return pending, err
 	}
-	if use == "image" {
-		file, err = normalizeVisionImage(file, payload)
-		if err != nil {
-			logger.Error("Skip image chat=%s inbox=%d part=%s: %v", c.external, source, file.Part, err)
-			prep.Next++
-			prep.Failures = 0
-			return true, a.savePreparation(ctx, id, prep, 0, "")
-		}
-	}
 	result, callErr := a.postFile(ctx, use, file, payload)
-	if ctx.Err() != nil {
+	if callErr != nil && ctx.Err() != nil {
 		return false, ctx.Err()
 	}
+	save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
 	var cost int64
 	var transcript string
 	if callErr == nil && use == "image" {
@@ -136,7 +104,7 @@ func (a *app) prepareFile(ctx context.Context, c chatState, id, source int64, pr
 			if uploaded.ExpiresAt <= 0 {
 				uploaded.ExpiresAt = time.Now().Add(imageTTL).Unix()
 			}
-			prep.Images = append(prep.Images, imageFile{ID: uploaded.ID, ExpiresAt: uploaded.ExpiresAt})
+			prep.Images = append(prep.Images, imageFile{ID: uploaded.ID, ExpiresAt: uploaded.ExpiresAt, Part: file.Part})
 		}
 	}
 	if callErr == nil && use == "audio" {
@@ -171,7 +139,7 @@ func (a *app) prepareFile(ctx context.Context, c chatState, id, source int64, pr
 		if err != nil {
 			return false, err
 		}
-		return true, a.transact(ctx, func(tx *sql.Tx) error {
+		return true, a.transact(save, func(tx *sql.Tx) error {
 			if _, err := tx.Exec("UPDATE ai_input SET prep_json=? WHERE id=?", string(raw), id); err != nil {
 				return err
 			}
@@ -187,7 +155,7 @@ func (a *app) prepareFile(ctx context.Context, c chatState, id, source int64, pr
 	}
 	prep.Next++
 	prep.Failures = 0
-	err = a.savePreparation(ctx, id, prep, cost, transcript)
+	err = a.savePreparation(save, id, prep, cost, transcript, "")
 	if err == nil && transcript != "" {
 		a.notify()
 	}
@@ -238,12 +206,13 @@ func (a *app) postFile(ctx context.Context, use string, file attachment, payload
 }
 
 type historyRow struct {
-	id     int64
-	role   string
-	state  string
-	items  []json.RawMessage
-	images []imageFile
-	cost   int64
+	id                 int64
+	role               string
+	state              string
+	items              []json.RawMessage
+	images             []imageFile
+	attachmentNotified bool
+	cost               int64
 }
 
 type aiRequest struct {
@@ -289,6 +258,7 @@ func (a *app) buildAIRequest(ctx context.Context, c chatState) (aiRequest, error
 				return result, err
 			}
 			row.images = prep.Images
+			row.attachmentNotified = prep.AttachmentNotified
 			for _, image := range row.images {
 				if image.ExpiresAt <= time.Now().Unix() {
 					contextChanged = true
@@ -474,12 +444,14 @@ func (a *app) generate(ctx context.Context, c chatState) (bool, error) {
 		"application/json", bytes.NewReader(request.body))
 	stop()
 	<-done
-	if ctx.Err() != nil {
+	if callErr != nil && ctx.Err() != nil {
 		return false, ctx.Err()
 	}
+	save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
 	if callErr != nil && status >= 400 && status < 500 && len(request.images) != 0 && badImage(raw) {
 		logger.Error("OpenAI unavailable image chat=%s input=%d: %v", c.external, request.last, openAIError(raw, callErr))
-		return true, a.expireImages(ctx, c, request, raw)
+		return true, a.expireImages(save, c, request, raw)
 	}
 	var cost int64
 	var output []json.RawMessage
@@ -493,9 +465,9 @@ func (a *app) generate(ctx context.Context, c chatState) (bool, error) {
 		}
 	}
 	if callErr != nil {
-		return true, a.generationFailed(ctx, c, request.last, cost, openAIError(raw, callErr))
+		return true, a.generationFailed(save, c, request.last, cost, openAIError(raw, callErr))
 	}
-	return true, a.finishGeneration(ctx, c, request, output, text, cost)
+	return true, a.finishGeneration(save, c, request, output, text, cost)
 }
 
 func openAIError(raw []byte, cause error) error {
@@ -603,12 +575,18 @@ func (a *app) expireImages(ctx context.Context, c chatState, request aiRequest, 
 		missing = request.images
 	}
 	return a.transact(ctx, func(tx *sql.Tx) error {
+		notify := false
 		for _, row := range request.rows {
 			changed := false
 			for i := range row.images {
 				if missing[row.images[i].ID] && row.images[i].ExpiresAt != 0 {
 					row.images[i].ExpiresAt = 0
 					changed = true
+					if row.state == "ready" && row.images[i].Part != "" {
+						if err := removeInboxAttachment(tx, row.id, row.images[i].Part); err != nil {
+							return err
+						}
+					}
 				}
 			}
 			if changed {
@@ -620,6 +598,18 @@ func (a *app) expireImages(ctx context.Context, c chatState, request aiRequest, 
 					string(raw), row.id); err != nil {
 					return err
 				}
+				if row.state == "ready" && !row.attachmentNotified {
+					if _, err := tx.Exec(`UPDATE ai_input SET prep_json=json_set(prep_json,'$.attachment_notified',json('true'))
+						WHERE id=?`, row.id); err != nil {
+						return err
+					}
+					notify = true
+				}
+			}
+		}
+		if notify {
+			if err := say(tx, c.id, unsupportedAttachment); err != nil {
+				return err
 			}
 		}
 		_, err := tx.Exec("UPDATE chats SET generating_at=NULL WHERE id=?", c.id)

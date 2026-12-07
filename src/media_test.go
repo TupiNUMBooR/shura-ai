@@ -23,11 +23,8 @@ func testPNG(t *testing.T) []byte {
 func TestNormalizeVisionImageUsesDetectedFormat(t *testing.T) {
 	input := testPNG(t)
 	unnamed := attachment{Filename: "max-download", ContentType: "application/octet-stream"}
-	if got := fileUse(unnamed, input); got != "image" {
-		t.Fatalf("fileUse = %q, want image", got)
-	}
-	meta, err := normalizeVisionImage(unnamed, input)
-	if err != nil || meta.Filename != "image.png" || meta.ContentType != "image/png" {
+	meta, use, err := prepareAttachment(unnamed, input)
+	if err != nil || use != "image" || meta.Filename != "image.png" || meta.ContentType != "image/png" {
 		t.Fatalf("PNG should get a matching extension and MIME: %+v, %v", meta, err)
 	}
 }
@@ -35,11 +32,29 @@ func TestNormalizeVisionImageUsesDetectedFormat(t *testing.T) {
 func TestNormalizeVisionImageRejectsAVIF(t *testing.T) {
 	payload := []byte("\x00\x00\x00\x18ftypavif\x00\x00\x00\x00avifmif1")
 	unnamed := attachment{Filename: "download", ContentType: "application/octet-stream"}
-	if got := fileUse(unnamed, payload); got != "image" {
-		t.Fatalf("fileUse = %q, want image", got)
-	}
-	if _, err := normalizeVisionImage(unnamed, payload); err == nil || !strings.Contains(err.Error(), "image/avif") {
+	if _, _, err := prepareAttachment(unnamed, payload); err == nil || !strings.Contains(err.Error(), "image/avif") {
 		t.Fatalf("want an unsupported-AVIF error, got %v", err)
+	}
+}
+
+func TestPrepareAttachmentHandlesAudioMIME(t *testing.T) {
+	for _, tc := range []struct {
+		media, filename, wantType, wantName string
+	}{
+		{"audio/mpeg", "download", "audio/mpeg", "audio.mp3"},
+		{"audio/x-m4a", "download", "audio/mp4", "audio.m4a"},
+		{"audio/x-wav", "download", "audio/wav", "audio.wav"},
+		{"application/ogg", "download", "audio/ogg", "audio.ogg"},
+	} {
+		t.Run(tc.media, func(t *testing.T) {
+			got, use, err := prepareAttachment(attachment{Filename: tc.filename, ContentType: tc.media}, nil)
+			if err != nil || use != "audio" || got.Filename != tc.wantName || got.ContentType != tc.wantType {
+				t.Fatalf("prepare attachment = %+v, %q, %v", got, use, err)
+			}
+		})
+	}
+	if _, _, err := prepareAttachment(attachment{Filename: "clip.mp4", ContentType: "video/mp4"}, nil); err == nil {
+		t.Fatal("explicit video MIME must not reach audio transcription")
 	}
 }
 

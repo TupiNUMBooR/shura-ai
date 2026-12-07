@@ -12,6 +12,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -19,7 +20,11 @@ import (
 	logger "github.com/tupinumboor/go-logger"
 )
 
-const maxEventBytes = 72 << 20
+const (
+	maxEventBytes = 72 << 20
+	// MAX Gateway can spend two minutes sending parts and another five seconds storing the result.
+	messengerSendTimeout = 2*time.Minute + 10*time.Second
+)
 
 type attachment struct {
 	Part        string `json:"part"`
@@ -28,17 +33,18 @@ type attachment struct {
 }
 
 type event struct {
-	Type          string       `json:"type"`
-	GatewayID     string       `json:"gateway_id"`
-	EventID       string       `json:"event_id"`
-	ChatID        string       `json:"chat_id"`
-	ChatType      string       `json:"chat_type"`
-	UserID        string       `json:"user_id"`
-	MessageID     string       `json:"message_id"`
-	Text          string       `json:"text"`
-	InteractionID string       `json:"interaction_id"`
-	Payload       string       `json:"payload"`
-	Attachments   []attachment `json:"attachments"`
+	Type             string       `json:"type"`
+	GatewayID        string       `json:"gateway_id"`
+	EventID          string       `json:"event_id"`
+	ChatID           string       `json:"chat_id"`
+	ChatType         string       `json:"chat_type"`
+	UserID           string       `json:"user_id"`
+	MessageID        string       `json:"message_id"`
+	Text             string       `json:"text"`
+	InteractionID    string       `json:"interaction_id"`
+	Payload          string       `json:"payload"`
+	Attachments      []attachment `json:"attachments"`
+	AttachmentErrors []string     `json:"attachment_errors"`
 }
 
 type button struct {
@@ -254,10 +260,23 @@ func (a *app) runOutbox(ctx context.Context, chat string) error {
 	if err != nil {
 		return err
 	}
-	body, status, sendErr := a.request(ctx, 55*time.Second, a.cfg.messenger, "/v1/messages",
+	body, status, sendErr := a.request(ctx, messengerSendTimeout, a.cfg.messenger, "/v1/messages",
 		messageKey, "application/json", bytes.NewReader(body))
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	unconfirmed := false
+	if sendErr == nil {
+		var confirmation struct {
+			IDs []string `json:"message_ids"`
+		}
+		if status != http.StatusCreated || json.Unmarshal(body, &confirmation) != nil ||
+			len(confirmation.IDs) == 0 || slices.ContainsFunc(confirmation.IDs, func(id string) bool {
+			return strings.TrimSpace(id) == ""
+		}) {
+			sendErr = errors.New("MAX gateway returned no message confirmation")
+			unconfirmed = true
+		}
 	}
 	if sendErr == nil {
 		_, err = a.db.ExecContext(ctx, `UPDATE messenger_outbox SET
@@ -275,13 +294,20 @@ func (a *app) runOutbox(ctx context.Context, chat string) error {
 		} `json:"error"`
 	}
 	_ = json.Unmarshal(body, &failure)
-	logger.Error("Send outbox=%d chat=%s attempt=%d: %v", id, external, attempts+1, sendErr)
 	stillRunning := failure.Error.Code == "request_in_progress"
-	knownNotSent := failure.Error.Delivery == "not_sent"
-	temporary := status == 0 || stillRunning || ((status == 429 || status >= 500) &&
+	knownNotSent := !unconfirmed && failure.Error.Delivery == "not_sent"
+	temporary := unconfirmed || status == 0 || stillRunning || ((status == 429 || status >= 500) &&
 		(knownNotSent || failure.Error.Delivery == ""))
+	if stillRunning && attempts < 2 {
+		logger.Debug("Outbox=%d chat=%s still sending at MAX gateway", id, external)
+	} else {
+		logger.Error("Send outbox=%d chat=%s attempt=%d: %v", id, external, attempts+1, sendErr)
+	}
 	if attempts < 2 && temporary {
 		delay := max(retryDelay(attempts+1), int64(failure.Error.RetryAfter)*1000)
+		if stillRunning {
+			delay = max(delay, messengerSendTimeout.Milliseconds())
+		}
 		if knownNotSent {
 			// This key has a cached definitive failure. A new key is safe only
 			// when the gateway guarantees it sent nothing.

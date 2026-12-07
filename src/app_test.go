@@ -452,9 +452,68 @@ func TestRejectedImageRetriesWithCaption(t *testing.T) {
 	_, _ = file.Write(testPNG(t))
 	_ = mp.Close()
 	post(t, server.URL+"/v1/events/messenger", mp.FormDataContentType(), bytes.NewReader(body.Bytes()), 204)
-	await(t, "reply without the rejected image", func() bool { return p.text("chat") == "ответ на подпись" })
+	await(t, "reply without the rejected image", func() bool {
+		return p.text("chat") == unsupportedAttachment+"|ответ на подпись"
+	})
 	if responses.Load() != 2 {
 		t.Fatalf("got %d Responses calls, want 2", responses.Load())
+	}
+	if scalar(t, a, "SELECT count(*) FROM messenger_inbox i,json_each(i.files_json)") != 0 {
+		t.Fatal("rejected image bytes stayed in inbox")
+	}
+}
+
+func TestUnsupportedAttachmentsNotifyOnceAndRemoveBytes(t *testing.T) {
+	var p testPlatform
+	a, server := testApp(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/responses" {
+			t.Errorf("unsupported file reached %s", r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		raw, _ := io.ReadAll(r.Body)
+		if !bytes.Contains(raw, []byte("KEEP_CAPTION")) {
+			t.Error("caption missing after unsupported attachments")
+		}
+		aiResponse(w, "ответ на подпись", "0")
+	}, p.serve)
+	startWorkers(t, a)
+	var body bytes.Buffer
+	mp := multipart.NewWriter(&body)
+	_ = mp.WriteField("event", `{"type":"message_received","gateway_id":"max-main","event_id":"unsupported",
+		"chat_id":"chat","user_id":"user","chat_type":"dialog","message_id":"unsupported","text":"KEEP_CAPTION",
+		"attachments":[{"part":"file_1","filename":"archive.zip","content_type":"application/zip"},
+		{"part":"file_2","filename":"clip.mp4","content_type":"video/mp4"}]}`)
+	for _, part := range []string{"file_1", "file_2"} {
+		file, _ := mp.CreateFormFile(part, "file")
+		_, _ = file.Write([]byte("unsupported bytes"))
+	}
+	_ = mp.Close()
+	for range 2 {
+		post(t, server.URL+"/v1/events/messenger", mp.FormDataContentType(), bytes.NewReader(body.Bytes()), 204)
+	}
+	await(t, "one notice and reply", func() bool {
+		return p.text("chat") == unsupportedAttachment+"|ответ на подпись"
+	})
+	if scalar(t, a, "SELECT count(*) FROM messenger_inbox i,json_each(i.files_json)") != 0 {
+		t.Fatal("unsupported attachment bytes stayed in inbox")
+	}
+}
+
+func TestMissingOversizedAttachmentCanNotifyWithoutInput(t *testing.T) {
+	var p testPlatform
+	a, server := testApp(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("no usable input, but Shura called %s", r.URL.Path)
+		w.WriteHeader(http.StatusBadRequest)
+	}, p.serve)
+	startWorkers(t, a)
+	sendEvent(t, server, event{EventID: "oversized", ChatID: "chat", UserID: "user",
+		AttachmentErrors: []string{"too_large"}})
+	await(t, "file-size notice", func() bool {
+		return p.text("chat") == "Вложение слишком большое. Попробуй отправить файл поменьше."
+	})
+	if scalar(t, a, "SELECT count(*) FROM ai_input") != 0 {
+		t.Fatal("file-size notice should not create AI input")
 	}
 }
 
@@ -568,6 +627,113 @@ func TestRestartAfterCommittedReply(t *testing.T) {
 	await(t, "sending committed reply", func() bool { return p.text("chat") == "сохранено" })
 	if requests.Load() != 1 || scalar(t, restarted, "SELECT count(*) FROM credit_entries WHERE kind='ai'") != 1 {
 		t.Fatal("restart repeated generation or the charge")
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type cancelOnClose struct {
+	io.Reader
+	cancel context.CancelFunc
+}
+
+func (b cancelOnClose) Close() error {
+	b.cancel()
+	return nil
+}
+
+func TestShutdownPersistsCompletedOpenAIResponse(t *testing.T) {
+	var p testPlatform
+	a, server := testApp(t, p.serve, p.serve)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	a.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != "/v1/responses" {
+			return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody}, nil
+		}
+		response := httptest.NewRecorder()
+		aiResponse(response, "готовый ответ", "0.000010")
+		return &http.Response{StatusCode: http.StatusOK, Body: cancelOnClose{response.Body, cancel}}, nil
+	})}
+	sendEvent(t, server, event{EventID: "one", ChatID: "chat", UserID: "user", Text: "one"})
+	if err := a.runChat(ctx, "1"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("worker did not stop: %v", err)
+	}
+	if scalar(t, a, "SELECT count(*) FROM messenger_outbox WHERE status='pending'") != 1 ||
+		scalar(t, a, "SELECT sum(delta) FROM credit_entries") != 999 {
+		t.Fatal("shutdown discarded an already completed reply or its charge")
+	}
+}
+
+func TestOutboxKeepsKeyUntilGatewayConfirmsDelivery(t *testing.T) {
+	var receivedKeys []string
+	var keysMu sync.Mutex
+	a, server := testApp(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}, func(w http.ResponseWriter, r *http.Request) {
+		keysMu.Lock()
+		defer keysMu.Unlock()
+		receivedKeys = append(receivedKeys, r.Header.Get("Idempotency-Key"))
+		switch len(receivedKeys) {
+		case 1:
+			w.WriteHeader(http.StatusConflict)
+			fmt.Fprint(w, `{"error":{"code":"request_in_progress","delivery":"unknown"}}`)
+		case 2:
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprint(w, `{"message_ids":["max-id"]}`)
+		}
+	})
+	sendEvent(t, server, event{EventID: "start", ChatID: "chat", UserID: "user", Text: "/start"})
+	if err := a.runChat(t.Context(), "1"); err != nil {
+		t.Fatal(err)
+	}
+	started := now()
+	for attempt := 1; attempt <= 3; attempt++ {
+		if err := a.runOutbox(t.Context(), "1"); err != nil {
+			t.Fatal(err)
+		}
+		if attempt == 1 && scalar(t, a, "SELECT retry_at FROM messenger_outbox") < started+messengerSendTimeout.Milliseconds() {
+			t.Fatal("retry was scheduled before the MAX gateway has time to finish")
+		}
+		if attempt < 3 {
+			if scalar(t, a, "SELECT count(*) FROM messenger_outbox WHERE status='pending'") != 1 {
+				t.Fatal("outbox settled before receiving MAX message IDs")
+			}
+			if _, err := a.db.Exec("UPDATE messenger_outbox SET retry_at=0"); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	keysMu.Lock()
+	defer keysMu.Unlock()
+	if len(receivedKeys) != 3 || receivedKeys[0] == "" || receivedKeys[1] != receivedKeys[0] ||
+		receivedKeys[2] != receivedKeys[0] || scalar(t, a, "SELECT count(*) FROM messenger_outbox WHERE status='sent'") != 1 {
+		t.Fatalf("unexpected outbox state or keys: %v", receivedKeys)
+	}
+}
+
+func TestClosedShopStillDispatchesReceipts(t *testing.T) {
+	var p testPlatform
+	a, server := testApp(t, p.serve, p.serve)
+	a.cfg.shop = false
+	sendEvent(t, server, event{EventID: "start", ChatID: "chat", UserID: "user", Text: "/start"})
+	if _, err := a.db.Exec(`INSERT INTO orders(id,source_event_id,chat_id,user_id,credits,amount_kopecks,status,receipt_status,created_at)
+		VALUES('new','click-1',1,1,1000,1900,'new','waiting',?),
+		('paid','click-2',1,1,1000,1900,'paid','pending',?)`, now(), now()); err != nil {
+		t.Fatal(err)
+	}
+	var orders []string
+	a.dispatch(t.Context(), func(key string, _ func() error) {
+		if order, ok := strings.CutPrefix(key, "order:"); ok {
+			orders = append(orders, order)
+		}
+	})
+	if len(orders) != 1 || orders[0] != "paid" {
+		t.Fatalf("closed shop dispatched wrong orders: %v", orders)
 	}
 }
 

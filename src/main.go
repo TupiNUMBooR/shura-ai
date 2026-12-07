@@ -22,7 +22,7 @@ var version = "dev"
 type config struct {
 	messenger, openAI, yookassa, npd            string
 	gatewayID, dbPath                           string
-	shop, showCredits                           bool
+	shop, showCredits, showTranscription        bool
 	welcomeCredits, creditsPerUSD, contextBytes int64
 }
 
@@ -59,14 +59,15 @@ func main() {
 
 func run() error {
 	cfg := config{
-		messenger:   env("MAX_GATEWAY_URL", "http://max-gateway:8080"),
-		openAI:      env("OPENAI_GATEWAY_URL", "http://openai-gateway:8080"),
-		yookassa:    env("YOOKASSA_GATEWAY_URL", "http://yookassa-gateway:8080"),
-		npd:         env("NPD_GATEWAY_URL", "http://npd-gateway:8080"),
-		gatewayID:   env("SHURA_GATEWAY_ID", "max-main"),
-		dbPath:      env("SHURA_DB_PATH", "/data/shura-ai.sqlite"),
-		shop:        env("SHOP_ENABLED", "1") == "1",
-		showCredits: os.Getenv("SHOW_CREDITS") == "true",
+		messenger:         env("MAX_GATEWAY_URL", "http://max-gateway:8080"),
+		openAI:            env("OPENAI_GATEWAY_URL", "http://openai-gateway:8080"),
+		yookassa:          env("YOOKASSA_GATEWAY_URL", "http://yookassa-gateway:8080"),
+		npd:               env("NPD_GATEWAY_URL", "http://npd-gateway:8080"),
+		gatewayID:         env("SHURA_GATEWAY_ID", "max-main"),
+		dbPath:            env("SHURA_DB_PATH", "/data/shura-ai.sqlite"),
+		shop:              env("SHOP_ENABLED", "1") == "1",
+		showCredits:       os.Getenv("SHOW_CREDITS") == "true",
+		showTranscription: os.Getenv("SHOW_TRANSCRIPTION") == "true",
 	}
 	var err error
 	cfg.welcomeCredits, err = boundedEnv("WELCOME_CREDITS", 1000, 0, 1000000000)
@@ -196,6 +197,10 @@ func (a *app) work(ctx context.Context) {
 }
 
 func (a *app) dispatch(ctx context.Context, start func(string, func() error)) {
+	orderQuery := `SELECT id FROM orders WHERE retry_at<=?1 AND receipt_status='pending'`
+	if a.cfg.shop {
+		orderQuery = `SELECT id FROM orders WHERE retry_at<=?1 AND (status='new' OR receipt_status='pending')`
+	}
 	for _, job := range []struct {
 		prefix string
 		query  string
@@ -210,8 +215,7 @@ func (a *app) dispatch(ctx context.Context, start func(string, func() error)) {
 		{"outbox:", `SELECT chat_id FROM messenger_outbox WHERE id IN
 			(SELECT min(id) FROM messenger_outbox WHERE status='pending' GROUP BY chat_id)
 			AND retry_at<=?1`, a.runOutbox},
-		{"order:", `SELECT id FROM orders WHERE retry_at<=?1
-			AND (status='new' OR receipt_status='pending')`, a.runOrder},
+		{"order:", orderQuery, a.runOrder},
 	} {
 		keys, err := a.jobKeys(ctx, job.query)
 		if err != nil {

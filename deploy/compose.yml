@@ -37,6 +37,7 @@ services:
     environment:
       MAX_BOT_TOKEN: ${MAX_BOT_TOKEN}
       GATEWAY_ID: max-main
+      MAX_DOWNLOAD_FILE_MIB: ${MAX_DOWNLOAD_FILE_MIB:-20}
       MESSENGER_CALLBACK_URL: http://shura-ai:8080/v1/events/messenger
       CALLBACK_RETENTION: "24h"
       SEND_RETENTION: "24h"

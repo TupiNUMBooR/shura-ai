@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -14,8 +15,9 @@ import (
 )
 
 const (
-	noCredits     = "Кредиты закончились. Пополни баланс, чтобы продолжить."
-	aiUnavailable = "Не получилось ответить. Попробуй ещё раз. Если ошибка повторяется, сделай /reset"
+	noCredits             = "Кредиты закончились. Пополни баланс, чтобы продолжить."
+	aiUnavailable         = "Не получилось ответить. Попробуй ещё раз. Если ошибка повторяется, сделай /reset"
+	unsupportedAttachment = "Не смогла обработать вложение. Попробуй отправить его в другом формате."
 )
 
 type chatState struct {
@@ -26,18 +28,20 @@ type chatState struct {
 }
 
 type preparation struct {
-	Text        string       `json:"text"`
-	Attachments []attachment `json:"attachments"`
-	Images      []imageFile  `json:"images,omitempty"`
-	Transcripts int          `json:"transcripts,omitempty"`
-	Next        int          `json:"next"`
-	Failures    int          `json:"failures"`
-	Seen        bool         `json:"seen"`
+	Text               string       `json:"text"`
+	Attachments        []attachment `json:"attachments"`
+	Images             []imageFile  `json:"images,omitempty"`
+	Transcripts        int          `json:"transcripts,omitempty"`
+	Next               int          `json:"next"`
+	Failures           int          `json:"failures"`
+	Seen               bool         `json:"seen"`
+	AttachmentNotified bool         `json:"attachment_notified,omitempty"`
 }
 
 type imageFile struct {
 	ID        string `json:"id"`
 	ExpiresAt int64  `json:"expires_at"`
+	Part      string `json:"part,omitempty"`
 }
 
 func (a *app) runChat(ctx context.Context, key string) error {
@@ -84,9 +88,20 @@ func (a *app) consumeMessage(ctx context.Context, c chatState) (bool, error) {
 		return false, err
 	}
 	command := strings.TrimSpace(e.Text)
+	attachmentNotice := ""
+	if slices.Contains(e.AttachmentErrors, "too_large") {
+		attachmentNotice = "Вложение слишком большое. Попробуй отправить файл поменьше."
+	} else if len(e.AttachmentErrors) != 0 {
+		attachmentNotice = "Не смогла загрузить вложение. Попробуй отправить его ещё раз."
+	}
 	err = a.transact(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.Exec("UPDATE messenger_inbox SET processed_at=? WHERE id=?", now(), id); err != nil {
 			return err
+		}
+		if attachmentNotice != "" {
+			if err := say(tx, c.id, attachmentNotice); err != nil {
+				return err
+			}
 		}
 		if strings.HasPrefix(command, "/") {
 			return a.command(tx, c, e, command)
@@ -94,7 +109,9 @@ func (a *app) consumeMessage(ctx context.Context, c chatState) (bool, error) {
 		if command == "" && len(e.Attachments) == 0 {
 			return nil
 		}
-		prep, err := json.Marshal(preparation{Text: e.Text, Attachments: e.Attachments})
+		prep, err := json.Marshal(preparation{
+			Text: e.Text, Attachments: e.Attachments, AttachmentNotified: attachmentNotice != "",
+		})
 		if err != nil {
 			return err
 		}
@@ -228,7 +245,7 @@ func (a *app) advanceDialog(ctx context.Context, c chatState) (bool, error) {
 	if !prep.Seen {
 		a.chatAction(ctx, c.external, "seen")
 		prep.Seen = true
-		return true, a.savePreparation(ctx, id, prep, 0, "")
+		return true, a.savePreparation(ctx, id, prep, 0, "", "")
 	}
 	if prep.Next < len(prep.Attachments) {
 		return a.prepareFile(ctx, c, id, source, prep)
@@ -270,7 +287,11 @@ func (a *app) hasIncoming(ctx context.Context, chat int64) (bool, error) {
 	return pending, err
 }
 
-func (a *app) savePreparation(ctx context.Context, id int64, prep preparation, cost int64, transcript string) error {
+func (a *app) savePreparation(ctx context.Context, id int64, prep preparation, cost int64, transcript, skippedPart string) error {
+	notify := skippedPart != "" && !prep.AttachmentNotified
+	if skippedPart != "" {
+		prep.AttachmentNotified = true
+	}
 	raw, err := json.Marshal(prep)
 	if err != nil {
 		return err
@@ -281,9 +302,23 @@ func (a *app) savePreparation(ctx context.Context, id int64, prep preparation, c
 			string(raw), cost, id).Scan(&chat); err != nil {
 			return err
 		}
-		if transcript == "" || os.Getenv("SHOW_TRANSCRIPTION") != "true" {
+		if skippedPart != "" {
+			if err := removeInboxAttachment(tx, id, skippedPart); err != nil {
+				return err
+			}
+		}
+		if notify {
+			return say(tx, chat, unsupportedAttachment)
+		}
+		if transcript == "" || !a.cfg.showTranscription {
 			return nil
 		}
 		return say(tx, chat, "🎙️ Я услышала:\n\n«"+transcript+"»")
 	})
+}
+
+func removeInboxAttachment(tx *sql.Tx, input int64, part string) error {
+	_, err := tx.Exec(`UPDATE messenger_inbox SET files_json=json_remove(files_json,'$.'||json_quote(?))
+		WHERE id=(SELECT source_inbox_id FROM ai_input WHERE id=?)`, part, input)
+	return err
 }
