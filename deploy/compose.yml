@@ -1,0 +1,87 @@
+# compose.yml
+services:
+  shura-ai:
+    image: ghcr.io/tupinumboor/shura-ai:latest
+    restart: unless-stopped
+    environment:
+      SHURA_DB_PATH: /data/shura-ai.sqlite
+      MAX_GATEWAY_URL: http://max-gateway:8080
+      OPENAI_GATEWAY_URL: http://openai-gateway:8080
+      YOOKASSA_GATEWAY_URL: http://yookassa-gateway:8080
+      NPD_GATEWAY_URL: http://npd-gateway:8080
+    volumes:
+      - ./data:/data
+
+  docker-logs-to-max:
+    image: ghcr.io/tupinumboor/docker-logs-to-max:latest
+    restart: unless-stopped
+    environment:
+      MAX_BOT_TOKEN: ${MAX_BOT_TOKEN}
+      MAX_DEBUG_CHAT_ID: ${MAX_DEBUG_CHAT_ID}
+      MAX_ALERT_CHAT_ID: ${MAX_ALERT_CHAT_ID}
+      LOG_BATCH_SECONDS: 60
+      CONTEXT_BEFORE_LINES: 10
+      INCIDENT_DELAY_SECONDS: 1
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+
+  max-gateway:
+    image: ghcr.io/tupinumboor/max-gateway:latest
+    restart: unless-stopped
+    environment:
+      MAX_BOT_TOKEN: ${MAX_BOT_TOKEN}
+      GATEWAY_ID: max-main
+      MESSENGER_CALLBACK_URL: http://shura-ai:8080/v1/events/messenger
+      CALLBACK_RETENTION: "24h"
+      SEND_RETENTION: "24h"
+    volumes:
+      - ./data:/data
+
+  openai-gateway:
+    image: ghcr.io/tupinumboor/openai-gateway:latest
+    restart: unless-stopped
+    environment:
+      OPENAI_API_KEY: ${OPENAI_API_KEY}
+    network_mode: "service:vpn"
+    depends_on:
+      vpn:
+        condition: service_healthy
+
+  vpn:
+    image: ghcr.io/qdm12/gluetun:latest
+    restart: unless-stopped
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    volumes:
+      - ./data:/vpn:ro
+    environment:
+      VPN_SERVICE_PROVIDER: custom
+      VPN_TYPE: openvpn
+      OPENVPN_CUSTOM_CONFIG: /vpn/client.ovpn
+      LOG_LEVEL: "warn"
+      FIREWALL_INPUT_PORTS: "8080"
+    networks:
+      default:
+        aliases:
+          - openai-gateway
+
+  yookassa-gateway:
+    image: ghcr.io/tupinumboor/yookassa-gateway:latest
+    restart: unless-stopped
+    environment:
+      YOOKASSA_SHOP_ID: ${YOOKASSA_SHOP_ID}
+      YOOKASSA_SECRET_KEY: ${YOOKASSA_SECRET_KEY}
+      YOOKASSA_RETURN_URL: https://web.max.ru/829005994
+      YOOKASSA_CALLBACK_URL: http://shura-ai:8080/v1/events/payment
+    volumes:
+      - ./data:/data
+
+  npd-gateway:
+    image: ghcr.io/tupinumboor/npd-gateway:latest
+    restart: unless-stopped
+    environment:
+      NPD_DEVICE_ID: ${NPD_DEVICE_ID}
+      NPD_INN: ${NPD_INN}
+      NPD_PASSWORD: ${NPD_PASSWORD}
