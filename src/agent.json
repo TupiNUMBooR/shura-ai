@@ -4,6 +4,8 @@
   "reasoning": {
     "effort": "low"
   },
+  "tools": [{"type": "web_search"}],
+  "tool_choice": "auto",
   "max_output_tokens": 4096,
   "store": false
 }

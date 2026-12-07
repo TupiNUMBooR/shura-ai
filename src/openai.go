@@ -14,6 +14,7 @@ import (
 	"mime/multipart"
 	"net/textproto"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -522,9 +523,10 @@ func readAIOutput(raw []byte) ([]json.RawMessage, string, error) {
 		var item struct {
 			Type    string `json:"type"`
 			Content []struct {
-				Type    string `json:"type"`
-				Text    string `json:"text"`
-				Refusal string `json:"refusal"`
+				Type        string        `json:"type"`
+				Text        string        `json:"text"`
+				Refusal     string        `json:"refusal"`
+				Annotations []webCitation `json:"annotations"`
 			} `json:"content"`
 		}
 		if err := json.Unmarshal(rawItem, &item); err != nil {
@@ -536,7 +538,7 @@ func readAIOutput(raw []byte) ([]json.RawMessage, string, error) {
 		for _, part := range item.Content {
 			switch part.Type {
 			case "output_text":
-				text = append(text, part.Text)
+				text = append(text, citeWebSources(part.Text, part.Annotations))
 			case "refusal":
 				text = append(text, part.Refusal)
 			}
@@ -547,6 +549,52 @@ func readAIOutput(raw []byte) ([]json.RawMessage, string, error) {
 		return nil, "", errors.New("OpenAI response has no text")
 	}
 	return response.Output, plain, nil
+}
+
+type webCitation struct {
+	Type string `json:"type"`
+	URL  string `json:"url"`
+	End  int    `json:"end_index"`
+}
+
+func citeWebSources(text string, citations []webCitation) string {
+	if len(citations) == 0 || strings.TrimSpace(text) == "" {
+		return text
+	}
+	chars := []rune(text)
+	at := make(map[int][]string)
+	for _, citation := range citations {
+		if citation.Type != "url_citation" || !isWebURL(citation.URL) ||
+			strings.ContainsAny(citation.URL, " \t\r\n") || strings.Contains(text, "("+citation.URL+")") {
+			continue
+		}
+		end := citation.End
+		if end <= 0 || end > len(chars) {
+			end = len(chars)
+		}
+		if !slices.Contains(at[end], citation.URL) {
+			at[end] = append(at[end], citation.URL)
+		}
+	}
+	if len(at) == 0 {
+		return text
+	}
+	positions := make([]int, 0, len(at))
+	for end := range at {
+		positions = append(positions, end)
+	}
+	slices.Sort(positions)
+	var result strings.Builder
+	start := 0
+	for _, end := range positions {
+		result.WriteString(string(chars[start:end]))
+		for _, link := range at[end] {
+			result.WriteString(" (" + link + ")")
+		}
+		start = end
+	}
+	result.WriteString(string(chars[start:]))
+	return result.String()
 }
 
 func badImage(raw []byte) bool {

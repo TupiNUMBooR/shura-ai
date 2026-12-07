@@ -235,6 +235,59 @@ func TestMultipartAndNullCost(t *testing.T) {
 	}
 }
 
+func TestWebSearchCitationsAndHistory(t *testing.T) {
+	var p testPlatform
+	var calls atomic.Int32
+	a, server := testApp(t, func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			ToolChoice string `json:"tool_choice"`
+			Tools      []struct {
+				Type string `json:"type"`
+			} `json:"tools"`
+			Input []struct {
+				Type    string          `json:"type"`
+				Content json.RawMessage `json:"content"`
+			} `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil ||
+			request.ToolChoice != "auto" || len(request.Tools) != 1 || request.Tools[0].Type != "web_search" {
+			t.Errorf("web search missing in Responses payload: %+v, %v", request, err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		switch calls.Add(1) {
+		case 1:
+			fmt.Fprint(w, `{"response":{"status":"completed","output":[
+				{"type":"web_search_call","id":"ws-test","status":"completed","action":{"type":"search","query":"snow"}},
+				{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Снег выпал. Дороги открыты.","annotations":[
+					{"type":"url_citation","end_index":11,"url":"https://example.test/snow"},
+					{"type":"url_citation","end_index":11,"url":"https://example.test/snow"},
+					{"type":"url_citation","end_index":11,"url":"file:///invalid"}
+				]}]}]},"cost_usd":0.01002}`)
+		case 2:
+			if len(request.Input) != 4 || request.Input[1].Type != "web_search_call" ||
+				request.Input[2].Type != "message" ||
+				!bytes.Contains(request.Input[2].Content, []byte(`"text":"Снег выпал. Дороги открыты."`)) {
+				t.Errorf("follow-up lost or rewrote search history: %+v", request.Input)
+			}
+			aiResponse(w, "Продолжаем.", "0")
+		default:
+			t.Error("unexpected extra Responses call")
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}, p.serve)
+	a.cfg.welcomeCredits = 2000
+	startWorkers(t, a)
+	sendEvent(t, server, event{EventID: "search", ChatID: "chat", UserID: "user", Text: "Проверь погоду"})
+	const answer = "Снег выпал. (https://example.test/snow) Дороги открыты."
+	await(t, "answer with an inline citation", func() bool { return p.text("chat") == answer })
+	if got := scalar(t, a, "SELECT sum(delta) FROM credit_entries"); got != 998 {
+		t.Fatalf("balance after paid web search = %d, want 998", got)
+	}
+	sendEvent(t, server, event{EventID: "follow-up", ChatID: "chat", UserID: "user", Text: "А дороги?"})
+	await(t, "follow-up after web search", func() bool { return p.text("chat") == answer+"|Продолжаем." })
+}
+
 func TestResetAndParallelChats(t *testing.T) {
 	var p testPlatform
 	started, release := make(chan struct{}), make(chan struct{})
