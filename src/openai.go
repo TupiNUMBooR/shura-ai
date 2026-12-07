@@ -12,6 +12,7 @@ import (
 	"math"
 	"mime"
 	"mime/multipart"
+	"net/http"
 	"net/textproto"
 	"path/filepath"
 	"strings"
@@ -80,6 +81,11 @@ func (a *app) prepareFile(ctx context.Context, c chatState, id, source int64, pr
 	payload, err := base64.StdEncoding.DecodeString(fileData)
 	if err != nil {
 		return false, err
+	}
+	media, _, _ := mime.ParseMediaType(file.ContentType)
+	if media == "application/ogg" || media == "audio/ogg" || http.DetectContentType(payload) == "application/ogg" {
+		file.Filename = "audio.ogg"
+		file.ContentType = "audio/ogg"
 	}
 	use := fileUse(file, payload)
 	if use == "" {

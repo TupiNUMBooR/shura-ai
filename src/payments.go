@@ -361,8 +361,11 @@ func (a *app) issueReceipt(ctx context.Context, order orderWork) error {
 			logger.Error("Receipt order=%s id=%s returned without a valid URL", order.id, receipt.ID)
 			return nil
 		}
-		return say(tx, order.chat, "Чек: "+receipt.URL)
+		return say(tx, order.chat, "Чек об оплате: "+receipt.URL)
 	})
-	a.notify()
+	if err == nil {
+		logger.Info("Receipt issued: order=%s payment=%s receipt=%s", order.id, payment.ID, receipt.ID)
+		a.notify()
+	}
 	return err
 }

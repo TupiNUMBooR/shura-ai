@@ -183,13 +183,16 @@ func TestMultipartAndNullCost(t *testing.T) {
 		switch r.URL.Path {
 		case "/v1/audio/transcriptions":
 			transcriptions.Add(1)
-			file, _, err := r.FormFile("file")
+			file, header, err := r.FormFile("file")
 			if err != nil {
 				t.Error(err)
 				w.WriteHeader(400)
 				return
 			}
 			defer file.Close()
+			if header.Filename != "audio.ogg" || header.Header.Get("Content-Type") != "audio/ogg" {
+				t.Errorf("incorrect OGG filename or MIME: %q %q", header.Filename, header.Header.Get("Content-Type"))
+			}
 			raw, _ := io.ReadAll(file)
 			if string(raw) != "voice-bytes" {
 				t.Errorf("incorrect voice bytes: %q", raw)
@@ -211,8 +214,8 @@ func TestMultipartAndNullCost(t *testing.T) {
 	mp := multipart.NewWriter(&body)
 	_ = mp.WriteField("event", `{"type":"message_received","gateway_id":"max-main","event_id":"voice",
 		"chat_id":"chat","user_id":"user","chat_type":"dialog","message_id":"voice",
-		"attachments":[{"part":"file_1","filename":"voice.ogg","content_type":"audio/ogg"}]}`)
-	file, _ := mp.CreateFormFile("file_1", "voice.ogg")
+		"attachments":[{"part":"file_1","filename":"voice","content_type":"application/ogg"}]}`)
+	file, _ := mp.CreateFormFile("file_1", "voice")
 	_, _ = file.Write([]byte("voice-bytes"))
 	_ = mp.Close()
 	for range 2 {
@@ -319,7 +322,9 @@ func TestPaidAndTestOrders(t *testing.T) {
 			}
 		}
 	}
-	await(t, "receipt message", func() bool { return strings.Contains(p.text("chat"), "Чек: https://tax.example/receipt") })
+	await(t, "receipt message", func() bool {
+		return strings.Contains(p.text("chat"), "Чек об оплате: https://tax.example/receipt")
+	})
 	if creates.Load() != 2 || receipts.Load() != 1 || scalar(t, a, "SELECT sum(delta) FROM credit_entries") != 3000 {
 		t.Fatal("payment, receipt or credit was duplicated")
 	}
