@@ -598,6 +598,68 @@ func TestFailedGenerationRecordsCostWithoutCharging(t *testing.T) {
 	}
 }
 
+func TestContextLimitSkipsOldReadyInputsWithoutCharging(t *testing.T) {
+	var p testPlatform
+	var requests atomic.Int32
+	a, server := testApp(t, func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		var body struct {
+			Input []struct {
+				Content string `json:"content"`
+			} `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		if len(body.Input) != 2 || body.Input[0].Content != "fresh first" || body.Input[1].Content != "fresh last" {
+			t.Errorf("want only the newest input in chronological order: %+v", body.Input)
+		}
+		aiResponse(w, "ответ", "0")
+	}, p.serve)
+	a.cfg.contextBytes = 100
+	sendEvent(t, server, event{EventID: "start", ChatID: "chat", UserID: "user", Text: "/start"})
+	insertInput := func(state, message string, cost int64) {
+		t.Helper()
+		raw, err := json.Marshal([]map[string]string{{"role": "user", "content": message}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.db.Exec(`INSERT INTO ai_input(chat_id,dialog_no,role,state,input_json,cost_nano,created_at)
+			VALUES(1,1,'user',?,?,?,?)`, state, raw, cost, now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runReady := func() {
+		t.Helper()
+		if _, err := a.db.Exec("UPDATE chats SET armed=1 WHERE id=1"); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.runChat(t.Context(), "1"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insertInput("in_history", "old history", 0)
+	insertInput("ready", strings.Repeat("overflow ", 30), 50000)
+	insertInput("ready", "fresh first", 10000)
+	insertInput("ready", "fresh last", 20000)
+	runReady()
+	if scalar(t, a, "SELECT count(*) FROM ai_input WHERE state='in_history' AND role='user'") != 3 ||
+		scalar(t, a, "SELECT count(*) FROM ai_input WHERE state='skipped'") != 1 ||
+		scalar(t, a, "SELECT reply_to_ai_input_id FROM ai_input WHERE role='assistant'") != 4 ||
+		scalar(t, a, "SELECT sum(delta) FROM credit_entries") != 997 ||
+		scalar(t, a, "SELECT sum(cost_nano) FROM credit_entries WHERE kind='ai_failed'") != 50000 {
+		t.Fatal("context overflow changed existing history or charged for excluded input")
+	}
+	insertInput("ready", strings.Repeat("oversize ", 30), 70000)
+	runReady()
+	if requests.Load() != 1 ||
+		scalar(t, a, "SELECT count(*) FROM ai_input WHERE state='skipped'") != 2 ||
+		scalar(t, a, "SELECT sum(delta) FROM credit_entries") != 997 ||
+		scalar(t, a, "SELECT sum(cost_nano) FROM credit_entries WHERE kind='ai_failed'") != 120000 {
+		t.Fatal("oversize input caused an AI call or charged the user")
+	}
+}
+
 func TestReceiptFailureStopsAfterThreeAttempts(t *testing.T) {
 	var p testPlatform
 	var calls atomic.Int32

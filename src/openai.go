@@ -252,6 +252,7 @@ type aiRequest struct {
 	images         map[string]bool
 	last           int64
 	prepCost       int64
+	includedReady  []int64
 	messages       int
 	newMessages    int
 	newAttachments int
@@ -274,7 +275,7 @@ func (a *app) buildAIRequest(ctx context.Context, c chatState) (aiRequest, error
 		if err := rows.Scan(&row.id, &row.role, &row.state, &raw, &prepared, &row.cost); err != nil {
 			return result, err
 		}
-		if row.state == "in_history" && size+int64(len(raw)) > a.cfg.contextBytes {
+		if size+int64(len(raw)) > a.cfg.contextBytes {
 			contextChanged = true
 			break
 		}
@@ -302,9 +303,10 @@ func (a *app) buildAIRequest(ctx context.Context, c chatState) (aiRequest, error
 				result.newAttachments += imageCount + prep.Transcripts
 			}
 		}
-		if row.state == "ready" {
+		if row.state == "ready" && len(row.items) > 0 {
+			result.includedReady = append(result.includedReady, row.id)
 			result.prepCost += row.cost
-			if result.last == 0 && len(row.items) > 0 {
+			if result.last == 0 {
 				result.last = row.id
 			}
 		}
@@ -429,11 +431,7 @@ func (a *app) generate(ctx context.Context, c chatState) (bool, error) {
 	}
 	if request.last == 0 {
 		return false, a.transact(ctx, func(tx *sql.Tx) error {
-			if err := recordFailedCost(tx, c.user, request.prepCost); err != nil {
-				return err
-			}
-			if _, err := tx.Exec("UPDATE ai_input SET state='skipped' WHERE chat_id=? AND dialog_no=? AND state='ready'",
-				c.id, c.dialog); err != nil {
+			if err := settleReadyInputs(tx, c, request.includedReady); err != nil {
 				return err
 			}
 			_, err := tx.Exec("UPDATE chats SET armed=0,no_credit_notice=0 WHERE id=?", c.id)
@@ -638,6 +636,31 @@ func recordFailedCost(tx *sql.Tx, user, cost int64) error {
 	return err
 }
 
+func settleReadyInputs(tx *sql.Tx, c chatState, included []int64) error {
+	if len(included) > 0 {
+		ids, err := json.Marshal(included)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE ai_input SET state='in_history'
+			WHERE chat_id=? AND dialog_no=? AND state='ready'
+			AND id IN (SELECT value FROM json_each(?))`, c.id, c.dialog, string(ids)); err != nil {
+			return err
+		}
+	}
+	var skippedCost int64
+	if err := tx.QueryRow(`SELECT coalesce(sum(cost_nano),0) FROM ai_input
+		WHERE chat_id=? AND dialog_no=? AND state='ready'`, c.id, c.dialog).Scan(&skippedCost); err != nil {
+		return err
+	}
+	if err := recordFailedCost(tx, c.user, skippedCost); err != nil {
+		return err
+	}
+	_, err := tx.Exec(`UPDATE ai_input SET state='skipped' WHERE chat_id=? AND dialog_no=? AND state='ready'`,
+		c.id, c.dialog)
+	return err
+}
+
 func (a *app) generationFailed(ctx context.Context, c chatState, last, cost int64, failure error) error {
 	attempt := c.failures + 1
 	logger.Error("OpenAI answer chat=%s input=%d attempt=%d: %v", c.external, last, attempt, failure)
@@ -695,8 +718,7 @@ func (a *app) finishGeneration(ctx context.Context, c chatState, req aiRequest, 
 			c.id, c.dialog, req.last, raw, cost, now()); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`UPDATE ai_input SET state='in_history' WHERE chat_id=? AND dialog_no=? AND state='ready'`,
-			c.id, c.dialog); err != nil {
+		if err := settleReadyInputs(tx, c, req.includedReady); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(`INSERT INTO credit_entries(user_id,kind,source_key,delta,cost_nano,created_at)
