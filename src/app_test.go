@@ -413,6 +413,10 @@ func TestWebSearchCitationsAndHistory(t *testing.T) {
 	sendEvent(t, server, event{EventID: "search", ChatID: "chat", UserID: "user", Text: "Проверь погоду"})
 	const answer = "Снег выпал. (https://example.test/snow) Дороги открыты."
 	await(t, "answer with an inline citation", func() bool { return p.text("chat") == answer })
+	if got := scalar(t, a, `SELECT count(*) FROM messenger_outbox
+		WHERE json_extract(CAST(body AS TEXT),'$.text_format')='markdown'`); got != 1 {
+		t.Fatalf("Markdown replies in the outbox = %d, want 1", got)
+	}
 	if got := scalar(t, a, "SELECT sum(delta) FROM credit_entries"); got != 998 {
 		t.Fatalf("balance after paid web search = %d, want 998", got)
 	}

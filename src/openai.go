@@ -816,7 +816,7 @@ func (a *app) finishGeneration(ctx context.Context, c chatState, req aiRequest, 
 			}
 			text += fmt.Sprintf("\n\n💜 %s: %s · Осталось: %d", label, creditAmount(credits), current)
 		}
-		if err := say(tx, c.id, text); err != nil {
+		if err := enqueue(tx, c.id, outgoingMessage{Text: text, TextFormat: "markdown"}); err != nil {
 			return err
 		}
 		if current <= 0 {
