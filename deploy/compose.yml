@@ -27,9 +27,9 @@ services:
       MAX_BOT_TOKEN: ${MAX_BOT_TOKEN}
       MAX_DEBUG_CHAT_ID: ${MAX_DEBUG_CHAT_ID}
       MAX_ALERT_CHAT_ID: ${MAX_ALERT_CHAT_ID}
-      LOG_BATCH_SECONDS: 60
+      LOG_BATCH_SECONDS: 300
       CONTEXT_BEFORE_LINES: 10
-      INCIDENT_DELAY_SECONDS: 1
+      INCIDENT_DELAY_SECONDS: 2
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
 
@@ -69,7 +69,7 @@ services:
       VPN_SERVICE_PROVIDER: custom
       VPN_TYPE: openvpn
       OPENVPN_CUSTOM_CONFIG: /vpn/client.ovpn
-      LOG_LEVEL: "warn"
+      # LOG_LEVEL: "warn"
       FIREWALL_INPUT_PORTS: "8080"
     networks:
       default:
