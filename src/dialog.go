@@ -166,7 +166,7 @@ func (a *app) command(tx *sql.Tx, c chatState, e event, command string) error {
 		if err != nil {
 			return err
 		}
-		return say(tx, c.id, fmt.Sprintf("Привет! Я Шура 💜\n\nТвоя ИИ-помощница. Могу отвечать на вопросы, разбирать задачи и помогать с идеями.\n\nБаланс: %d кредитов\n\n/start или /help — справка\n/buy — купить кредиты\n/balance — мой баланс\n/reset — начать новый диалог\n/support — обращение в поддержку", credits))
+		return say(tx, c.id, fmt.Sprintf("Привет! Я Шура 💜\n\nТвоя ИИ-помощница. Могу отвечать на вопросы, разбирать задачи и помогать с идеями. Могу искать в интернете по запросу. Ответ с веб-поиском расходует больше кредитов.\n\nБаланс: %d кредитов\n\n/start или /help — справка\n/buy — купить кредиты\n/balance — мой баланс\n/reset — начать новый диалог\n/support — обращение в поддержку", credits))
 	case command == "/balance":
 		credits, err := balance(tx, c.user)
 		if err != nil {

@@ -630,7 +630,9 @@ func citeWebSources(text string, citations []webCitation) string {
 	for _, end := range positions {
 		result.WriteString(string(chars[start:end]))
 		for _, link := range at[end] {
-			result.WriteString(" (" + link + ")")
+			result.WriteString(" (")
+			result.WriteString(link)
+			result.WriteByte(')')
 		}
 		start = end
 	}
