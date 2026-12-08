@@ -21,6 +21,11 @@ import (
 
 const shopClosed = "Магазин скоро откроется 💜"
 
+const (
+	receiptAttemptsLimit     = 3
+	receiptAuthAttemptsLimit = 6
+)
+
 type creditPackage struct {
 	Credits int64 `json:"credits"`
 	Rubles  int64 `json:"rub"`
@@ -207,15 +212,15 @@ type orderWork struct {
 	id, status, receipt       string
 	chat, credits, amount     int64
 	attempts, receiptAttempts int
-	payment                   []byte
+	payment, receiptResponse  []byte
 }
 
 func (a *app) runOrder(ctx context.Context, id string) error {
 	order := orderWork{id: id}
 	err := a.db.QueryRowContext(ctx, `SELECT chat_id,credits,amount_kopecks,status,attempts,
-		receipt_status,receipt_attempts,payment_json FROM orders WHERE id=? AND retry_at<=?`, id, now()).
+		receipt_status,receipt_attempts,payment_json,receipt_json FROM orders WHERE id=? AND retry_at<=?`, id, now()).
 		Scan(&order.chat, &order.credits, &order.amount, &order.status, &order.attempts,
-			&order.receipt, &order.receiptAttempts, &order.payment)
+			&order.receipt, &order.receiptAttempts, &order.payment, &order.receiptResponse)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -303,15 +308,38 @@ func isWebURL(value string) bool {
 	return err == nil && u.Hostname() != "" && u.User == nil && (u.Scheme == "https" || u.Scheme == "http")
 }
 
+type receiptResult struct {
+	ID                  string `json:"id,omitempty"`
+	URL                 string `json:"url,omitempty"`
+	Error               string `json:"error,omitempty"`
+	PriorIssueUncertain bool   `json:"prior_issue_uncertain,omitempty"`
+}
+
+func (r receiptResult) attemptLimit() int {
+	if r.Error == "npd_auth_failed" && !r.PriorIssueUncertain {
+		return receiptAuthAttemptsLimit
+	}
+	return receiptAttemptsLimit
+}
+
+func receiptRetryDelay(attempt int) time.Duration {
+	return min(30*time.Second+time.Duration(attempt-1)*15*time.Second, time.Minute)
+}
+
 func (a *app) issueReceipt(ctx context.Context, order orderWork) error {
-	if order.receiptAttempts >= 3 {
+	var previous receiptResult
+	_ = json.Unmarshal(order.receiptResponse, &previous)
+	if order.receiptAttempts >= previous.attemptLimit() {
 		logger.Error("Receipt order=%s: all attempts spent", order.id)
 		_, err := a.db.ExecContext(ctx, "UPDATE orders SET receipt_status='failed' WHERE id=?", order.id)
 		return err
 	}
 	attempt := order.receiptAttempts + 1
-	// Persist the attempt before calling NPD so crashes also respect the retry limit.
-	if _, err := a.db.ExecContext(ctx, "UPDATE orders SET receipt_attempts=? WHERE id=?", attempt, order.id); err != nil {
+	delay := receiptRetryDelay(attempt)
+	// Reserve this attempt without carrying over a known authentication failure.
+	// If Shura stops during the call, the new outcome remains unknown.
+	if _, err := a.db.ExecContext(ctx, `UPDATE orders SET receipt_attempts=?,receipt_json=NULL,retry_at=? WHERE id=?`,
+		attempt, now()+delay.Milliseconds(), order.id); err != nil {
 		return err
 	}
 	var event paymentEvent
@@ -335,22 +363,35 @@ func (a *app) issueReceipt(ctx context.Context, order orderWork) error {
 		raw, _, err = a.request(ctx, 55*time.Second, a.cfg.npd, "/v1/receipts", "",
 			"application/json", bytes.NewReader(body))
 	}
-	var receipt struct {
-		ID  string `json:"id"`
-		URL string `json:"url"`
-	}
+	var receipt receiptResult
 	_ = json.Unmarshal(raw, &receipt)
 	if receipt.ID == "" {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		logger.Error("Receipt order=%s payment=%s attempt=%d: no ID (error=%v)", order.id, payment.ID, attempt, err)
+		if receipt.Error == "npd_auth_failed" && order.receiptAttempts > 0 && previous.attemptLimit() == receiptAttemptsLimit {
+			// A later login failure does not settle an earlier attempt to issue a receipt.
+			receipt.PriorIssueUncertain = true
+			encoded, encodeErr := json.Marshal(receipt)
+			if encodeErr != nil {
+				return encodeErr
+			}
+			raw = encoded
+		}
+		limit := receipt.attemptLimit()
 		status := "pending"
-		if attempt >= 3 {
+		var retryAt int64
+		if attempt >= limit {
 			status = "failed"
+			logger.Error("Receipt order=%s payment=%s attempt=%d: no ID, stopped (code=%q error=%v)",
+				order.id, payment.ID, attempt, receipt.Error, err)
+		} else {
+			retryAt = now() + delay.Milliseconds()
+			logger.Error("Receipt order=%s payment=%s attempt=%d/%d: no ID, retry in %s (code=%q error=%v)",
+				order.id, payment.ID, attempt, limit, delay, receipt.Error, err)
 		}
 		_, err := a.db.ExecContext(ctx, `UPDATE orders SET receipt_status=?, receipt_json=?, retry_at=? WHERE id=?`,
-			status, raw, now()+retryDelay(attempt), order.id)
+			status, raw, retryAt, order.id)
 		return err
 	}
 	save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)

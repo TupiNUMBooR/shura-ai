@@ -113,6 +113,8 @@ services:
         VERSION: ${VERSION:-dev}
     image: npd-gateway:${VERSION:-dev}
     restart: unless-stopped
+    dns:
+      - ${NPD_DNS_SERVER:-8.8.8.8}
     environment:
       NPD_DEVICE_ID: 000000000000000000002
       NPD_INN: ${NPD_INN}

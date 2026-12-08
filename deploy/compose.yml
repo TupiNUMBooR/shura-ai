@@ -88,6 +88,8 @@ services:
   npd-gateway:
     image: ghcr.io/tupinumboor/npd-gateway:latest
     restart: unless-stopped
+    dns:
+      - ${NPD_DNS_SERVER:-8.8.8.8}
     environment:
       NPD_DEVICE_ID: 000000000000000000003
       NPD_INN: ${NPD_INN}

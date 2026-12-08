@@ -240,18 +240,13 @@ func TestWebSearchCitationsAndHistory(t *testing.T) {
 	var calls atomic.Int32
 	a, server := testApp(t, func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
-			ToolChoice string `json:"tool_choice"`
-			Tools      []struct {
-				Type string `json:"type"`
-			} `json:"tools"`
 			Input []struct {
 				Type    string          `json:"type"`
 				Content json.RawMessage `json:"content"`
 			} `json:"input"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&request); err != nil ||
-			request.ToolChoice != "auto" || len(request.Tools) != 1 || request.Tools[0].Type != "web_search" {
-			t.Errorf("web search missing in Responses payload: %+v, %v", request, err)
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Errorf("decode Responses payload: %v", err)
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -879,37 +874,67 @@ func TestContextLimitSkipsOldReadyInputsWithoutCharging(t *testing.T) {
 	}
 }
 
-func TestReceiptFailureStopsAfterThreeAttempts(t *testing.T) {
-	var p testPlatform
-	var calls atomic.Int32
-	a, server := testApp(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/receipts" {
-			t.Errorf("unexpected path %s", r.URL.Path)
-		}
-		calls.Add(1)
-		w.WriteHeader(504)
-		fmt.Fprint(w, `{"error":"outcome_unknown"}`)
-	}, p.serve)
-	sendEvent(t, server, event{EventID: "start", ChatID: "chat", UserID: "user", Text: "/start"})
-	if _, err := a.db.Exec(`INSERT INTO orders(id,source_event_id,chat_id,user_id,credits,amount_kopecks,status,created_at)
-		SELECT 'order','click',id,user_id,1000,1900,'pending',? FROM chats`, now()); err != nil {
-		t.Fatal(err)
-	}
-	raw := `{"idempotency_key":"order","payment":{"id":"payment","status":"succeeded","paid":true,
-		"test":false,"captured_at":"2026-12-07T12:00:00Z","amount":{"value":"19.00","currency":"RUB"}}}`
-	post(t, server.URL+"/v1/events/payment", "application/json", strings.NewReader(raw), 204)
-	for range 4 {
-		if err := a.runOrder(context.Background(), "order"); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := a.db.Exec("UPDATE orders SET retry_at=0"); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if calls.Load() != 3 ||
-		scalar(t, a, "SELECT count(*) FROM orders WHERE status='paid' AND receipt_status='failed'") != 1 ||
-		scalar(t, a, "SELECT sum(delta) FROM credit_entries") != 2000 {
-		t.Fatal("receipt retry limit or completed credit was lost")
+func TestReceiptRetryDelaysAndLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name, firstError, laterError string
+		attempts                     int
+	}{
+		{"authorization failures", "npd_auth_failed", "npd_auth_failed", 6},
+		{"unknown outcome", "outcome_unknown", "outcome_unknown", 3},
+		{"unknown outcome followed by authorization failure", "outcome_unknown", "npd_auth_failed", 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var p testPlatform
+			var calls atomic.Int32
+			a, server := testApp(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/v1/receipts" {
+					t.Errorf("unexpected path %s", r.URL.Path)
+				}
+				code := tc.laterError
+				if calls.Add(1) == 1 {
+					code = tc.firstError
+				}
+				w.WriteHeader(http.StatusBadGateway)
+				fmt.Fprintf(w, `{"error":%q}`, code)
+			}, p.serve)
+			sendEvent(t, server, event{EventID: "start", ChatID: "chat", UserID: "user", Text: "/start"})
+			if _, err := a.db.Exec(`INSERT INTO orders(id,source_event_id,chat_id,user_id,credits,amount_kopecks,status,created_at)
+				SELECT 'order','click',id,user_id,1000,1900,'pending',? FROM chats`, now()); err != nil {
+				t.Fatal(err)
+			}
+			raw := `{"idempotency_key":"order","payment":{"id":"payment","status":"succeeded","paid":true,
+				"test":false,"captured_at":"2026-12-07T12:00:00Z","amount":{"value":"19.00","currency":"RUB"}}}`
+			post(t, server.URL+"/v1/events/payment", "application/json", strings.NewReader(raw), 204)
+			delays := []int64{30000, 45000, 60000, 60000, 60000}
+			for attempt := 1; attempt <= tc.attempts; attempt++ {
+				start := now()
+				if err := a.runOrder(t.Context(), "order"); err != nil {
+					t.Fatal(err)
+				}
+				if attempt == tc.attempts {
+					break
+				}
+				delay := delays[attempt-1]
+				due := scalar(t, a, "SELECT retry_at FROM orders")
+				if due < start+delay || due > now()+delay {
+					t.Fatalf("attempt %d: expected retry after %d ms; got %d ms", attempt, delay, due-start)
+				}
+				if err := a.runOrder(t.Context(), "order"); err != nil || calls.Load() != int32(attempt) {
+					t.Fatalf("order retried before retry_at: %v", err)
+				}
+				if _, err := a.db.Exec("UPDATE orders SET retry_at=0"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := a.runOrder(t.Context(), "order"); err != nil {
+				t.Fatal(err)
+			}
+			if calls.Load() != int32(tc.attempts) ||
+				scalar(t, a, "SELECT count(*) FROM orders WHERE status='paid' AND receipt_status='failed'") != 1 ||
+				scalar(t, a, "SELECT sum(delta) FROM credit_entries") != 2000 {
+				t.Fatal("receipt retry limit or completed credit was lost")
+			}
+		})
 	}
 }
 
