@@ -127,22 +127,20 @@ func run() error {
 		ReadTimeout: 90 * time.Second, WriteTimeout: 90 * time.Second,
 	}
 	serverResult := make(chan error, 1)
-	go func() {
-		logger.Info("Starting shura-ai (version=%s) on %s", version, server.Addr)
-		serverResult <- server.ListenAndServe()
-	}()
+	logger.Info("Starting shura-ai (version=%s)", version)
+	go func() { serverResult <- server.ListenAndServe() }()
 	select {
 	case err = <-serverResult:
 		cancel()
 	case <-ctx.Done():
 	}
+	logger.Info("Shutting down shura-ai (version=%s)", version)
 	shutdown, stop := context.WithTimeout(context.Background(), 10*time.Second)
 	defer stop()
 	if shutdownErr := server.Shutdown(shutdown); shutdownErr != nil && err == nil {
 		err = shutdownErr
 	}
 	<-workersDone
-	logger.Info("Stopping shura-ai (version=%s)", version)
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
