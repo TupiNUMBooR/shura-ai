@@ -6,6 +6,9 @@ services:
       args:
         VERSION: ${VERSION:-dev}
     image: shura-ai:${VERSION:-dev}
+    depends_on:
+      openai-gateway:
+        condition: service_started
     environment:
       SHURA_DB_PATH: /data/shura-ai.sqlite
       SHOP_ENABLED: ${SHOP_ENABLED:-1}

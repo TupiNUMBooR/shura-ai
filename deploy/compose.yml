@@ -3,6 +3,9 @@ services:
   shura-ai:
     image: ghcr.io/tupinumboor/shura-ai:latest
     restart: unless-stopped
+    depends_on:
+      openai-gateway:
+        condition: service_started
     environment:
       SHURA_DB_PATH: /data/shura-ai.sqlite
       SHOP_ENABLED: ${SHOP_ENABLED:-1}
