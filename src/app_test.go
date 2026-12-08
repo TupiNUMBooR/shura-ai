@@ -221,17 +221,149 @@ func TestMultipartAndNullCost(t *testing.T) {
 	for range 2 {
 		post(t, server.URL+"/v1/events/messenger", mp.FormDataContentType(), bytes.NewReader(body.Bytes()), 204)
 	}
-	await(t, "one reply", func() bool { return p.text("chat") == "готово" })
+	await(t, "transcript and reply", func() bool {
+		return p.text("chat") == "🎙️ Я услышала:\n\n«голос»|готово"
+	})
 	if got := scalar(t, a, "SELECT sum(delta) FROM credit_entries"); got != 998 {
 		t.Fatalf("balance=%d, want 998", got)
 	}
 	if transcriptions.Load() != 1 || responses.Load() != 1 || scalar(t, a, "SELECT count(*) FROM messenger_inbox") != 1 {
 		t.Fatal("duplicate callback repeated work")
 	}
+	if scalar(t, a, "SELECT delta FROM credit_entries WHERE kind='transcription'") != -2 ||
+		scalar(t, a, "SELECT delta FROM credit_entries WHERE kind='ai'") != 0 {
+		t.Fatal("transcription must be charged once even when the answer has unknown cost")
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.seen != 1 {
 		t.Fatalf("seen=%d, want 1", p.seen)
+	}
+}
+
+func sendVoice(t *testing.T, server *httptest.Server, count int) {
+	t.Helper()
+	e := event{Type: "message_received", GatewayID: "max-main", EventID: "voice",
+		ChatID: "chat", ChatType: "dialog", UserID: "user", MessageID: "voice"}
+	var body bytes.Buffer
+	mp := multipart.NewWriter(&body)
+	for i := range count {
+		part := fmt.Sprintf("file_%d", i+1)
+		e.Attachments = append(e.Attachments, attachment{Part: part, Filename: "voice.ogg", ContentType: "audio/ogg"})
+		file, err := mp.CreateFormFile(part, "voice.ogg")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(file, "voice-bytes"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw, err := json.Marshal(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mp.WriteField("event", string(raw)); err != nil {
+		t.Fatal(err)
+	}
+	if err := mp.Close(); err != nil {
+		t.Fatal(err)
+	}
+	post(t, server.URL+"/v1/events/messenger", mp.FormDataContentType(), &body, 204)
+}
+
+func TestAudioAndAnswerChargeSeparately(t *testing.T) {
+	var p testPlatform
+	answerStarted, finishAnswer := make(chan struct{}), make(chan struct{})
+	a, server := testApp(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/audio/transcriptions" {
+			fmt.Fprint(w, `{"response":{"text":"голос"},"cost_usd":0.00015}`)
+			return
+		}
+		close(answerStarted)
+		select {
+		case <-finishAnswer:
+			aiResponse(w, "ответ", "0.00022")
+		case <-r.Context().Done():
+		}
+	}, p.serve)
+	a.cfg.showCredits = true
+	a.cfg.welcomeCredits = 837
+	startWorkers(t, a)
+	var release sync.Once
+	defer release.Do(func() { close(finishAnswer) })
+	sendVoice(t, server, 1)
+	select {
+	case <-answerStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("answer did not start")
+	}
+	const heard = "🎙️ Я услышала:\n\n«голос»\n\n💜 Списано за расшифровку: 15 кредитов"
+	await(t, "transcription receipt before answer", func() bool { return p.text("chat") == heard })
+	if scalar(t, a, "SELECT sum(delta) FROM credit_entries") != 822 {
+		t.Fatal("only the transcription should be paid while generating the answer")
+	}
+	release.Do(func() { close(finishAnswer) })
+	await(t, "separate answer charge", func() bool {
+		return p.text("chat") == heard+"|ответ\n\n💜 Списано за ответ: 22 кредита · Осталось: 800"
+	})
+	if scalar(t, a, "SELECT sum(delta) FROM credit_entries") != 800 {
+		t.Fatal("the answer charged for the transcription again")
+	}
+}
+
+func TestResetPreservesTranscriptionCharge(t *testing.T) {
+	var p testPlatform
+	started, released := make(chan struct{}), make(chan struct{})
+	a, server := testApp(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/audio/transcriptions" {
+			t.Error("OpenAI answer ran after queued reset")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		close(started)
+		select {
+		case <-released:
+			fmt.Fprint(w, `{"response":{"text":"голос"},"cost_usd":0.00015}`)
+		case <-r.Context().Done():
+		}
+	}, p.serve)
+	startWorkers(t, a)
+	sendVoice(t, server, 1)
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("transcription did not start")
+	}
+	sendEvent(t, server, event{EventID: "reset", ChatID: "chat", UserID: "user", Text: "/reset"})
+	close(released)
+	await(t, "transcript then reset", func() bool {
+		return p.text("chat") == "🎙️ Я услышала:\n\n«голос»|Начали новый диалог 💜"
+	})
+	if scalar(t, a, "SELECT sum(delta) FROM credit_entries") != 985 ||
+		scalar(t, a, "SELECT count(*) FROM credit_entries WHERE kind='transcription'") != 1 {
+		t.Fatal("reset refunded or duplicated the completed transcription charge")
+	}
+}
+
+func TestTranscriptionChecksBalanceBeforeNextAttachment(t *testing.T) {
+	var p testPlatform
+	var calls atomic.Int32
+	a, server := testApp(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/audio/transcriptions" || calls.Add(1) != 1 {
+			t.Errorf("unexpected OpenAI call after balance ran out: %s", r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		fmt.Fprint(w, `{"response":{"text":"первое"},"cost_usd":0.00001}`)
+	}, p.serve)
+	a.cfg.welcomeCredits = 1
+	startWorkers(t, a)
+	sendVoice(t, server, 2)
+	await(t, "transcript and no-credit notice", func() bool {
+		return p.text("chat") == "🎙️ Я услышала:\n\n«первое»|"+noCredits
+	})
+	if calls.Load() != 1 || scalar(t, a, "SELECT sum(delta) FROM credit_entries") != 0 {
+		t.Fatal("balance allowed more paid AI work")
 	}
 }
 

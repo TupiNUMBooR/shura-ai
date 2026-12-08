@@ -22,7 +22,7 @@ var version = "dev"
 type config struct {
 	messenger, openAI, yookassa, npd            string
 	gatewayID, dbPath                           string
-	shop, showCredits, showTranscription        bool
+	shop, showCredits                           bool
 	welcomeCredits, creditsPerUSD, contextBytes int64
 }
 
@@ -32,6 +32,7 @@ type app struct {
 	db       *sql.DB
 	client   *http.Client
 	aiSlots  chan struct{}
+	aiUsers  sync.Map
 	wake     chan struct{}
 }
 
@@ -59,15 +60,14 @@ func main() {
 
 func run() error {
 	cfg := config{
-		messenger:         env("MAX_GATEWAY_URL", "http://max-gateway:8080"),
-		openAI:            env("OPENAI_GATEWAY_URL", "http://openai-gateway:8080"),
-		yookassa:          env("YOOKASSA_GATEWAY_URL", "http://yookassa-gateway:8080"),
-		npd:               env("NPD_GATEWAY_URL", "http://npd-gateway:8080"),
-		gatewayID:         env("SHURA_GATEWAY_ID", "max-main"),
-		dbPath:            env("SHURA_DB_PATH", "/data/shura-ai.sqlite"),
-		shop:              env("SHOP_ENABLED", "1") == "1",
-		showCredits:       os.Getenv("SHOW_CREDITS") == "true",
-		showTranscription: os.Getenv("SHOW_TRANSCRIPTION") == "true",
+		messenger:   env("MAX_GATEWAY_URL", "http://max-gateway:8080"),
+		openAI:      env("OPENAI_GATEWAY_URL", "http://openai-gateway:8080"),
+		yookassa:    env("YOOKASSA_GATEWAY_URL", "http://yookassa-gateway:8080"),
+		npd:         env("NPD_GATEWAY_URL", "http://npd-gateway:8080"),
+		gatewayID:   env("SHURA_GATEWAY_ID", "max-main"),
+		dbPath:      env("SHURA_DB_PATH", "/data/shura-ai.sqlite"),
+		shop:        env("SHOP_ENABLED", "1") == "1",
+		showCredits: os.Getenv("SHOW_CREDITS") == "true",
 	}
 	var err error
 	cfg.welcomeCredits, err = boundedEnv("WELCOME_CREDITS", 1000, 0, 1000000000)

@@ -205,12 +205,11 @@ func (a *app) command(tx *sql.Tx, c chatState, e event, command string) error {
 }
 
 func (a *app) advanceDialog(ctx context.Context, c chatState) (bool, error) {
-	var credits int64
-	err := a.db.QueryRowContext(ctx, "SELECT coalesce(sum(delta),0) FROM credit_entries WHERE user_id=?", c.user).Scan(&credits)
+	hasCredits, err := a.hasCredits(ctx, c.user)
 	if err != nil {
 		return false, err
 	}
-	if credits <= 0 {
+	if !hasCredits {
 		err := a.transact(ctx, func(tx *sql.Tx) error {
 			if _, err := tx.Exec("UPDATE chats SET armed=0,no_credit_notice=1 WHERE id=?", c.id); err != nil {
 				return err
@@ -245,7 +244,7 @@ func (a *app) advanceDialog(ctx context.Context, c chatState) (bool, error) {
 	if !prep.Seen {
 		a.chatAction(ctx, c.external, "seen")
 		prep.Seen = true
-		return true, a.savePreparation(ctx, id, prep, 0, "", "")
+		return true, a.savePreparation(ctx, id, prep, "", nil)
 	}
 	if prep.Next < len(prep.Attachments) {
 		return a.prepareFile(ctx, c, id, source, prep)
@@ -287,7 +286,12 @@ func (a *app) hasIncoming(ctx context.Context, chat int64) (bool, error) {
 	return pending, err
 }
 
-func (a *app) savePreparation(ctx context.Context, id int64, prep preparation, cost int64, transcript, skippedPart string) error {
+type transcription struct {
+	text string
+	cost int64
+}
+
+func (a *app) savePreparation(ctx context.Context, id int64, prep preparation, skippedPart string, transcript *transcription) error {
 	notify := skippedPart != "" && !prep.AttachmentNotified
 	if skippedPart != "" {
 		prep.AttachmentNotified = true
@@ -298,8 +302,8 @@ func (a *app) savePreparation(ctx context.Context, id int64, prep preparation, c
 	}
 	return a.transact(ctx, func(tx *sql.Tx) error {
 		var chat int64
-		if err := tx.QueryRow("UPDATE ai_input SET prep_json=?,cost_nano=cost_nano+? WHERE id=? RETURNING chat_id",
-			string(raw), cost, id).Scan(&chat); err != nil {
+		if err := tx.QueryRow("UPDATE ai_input SET prep_json=? WHERE id=? RETURNING chat_id",
+			string(raw), id).Scan(&chat); err != nil {
 			return err
 		}
 		if skippedPart != "" {
@@ -310,10 +314,29 @@ func (a *app) savePreparation(ctx context.Context, id int64, prep preparation, c
 		if notify {
 			return say(tx, chat, unsupportedAttachment)
 		}
-		if transcript == "" || !a.cfg.showTranscription {
+		if transcript == nil {
 			return nil
 		}
-		return say(tx, chat, "🎙️ Я услышала:\n\n«"+transcript+"»")
+		credits := a.creditsForCost(transcript.cost)
+		entry, err := tx.Exec(`INSERT INTO credit_entries(user_id,kind,source_key,delta,cost_nano,created_at)
+			SELECT user_id,'transcription',?,?,?,? FROM chats WHERE id=?
+			ON CONFLICT(kind,source_key) DO NOTHING`,
+			fmt.Sprintf("%d/%d", id, prep.Next-1), -credits, transcript.cost, now(), chat)
+		if err != nil {
+			return err
+		}
+		inserted, err := entry.RowsAffected()
+		if err != nil || inserted == 0 {
+			return err
+		}
+		message := "🎙️ Не расслышала голосовое."
+		if transcript.text != "" {
+			message = "🎙️ Я услышала:\n\n«" + transcript.text + "»"
+		}
+		if a.cfg.showCredits {
+			message += "\n\n💜 Списано за расшифровку: " + creditAmount(credits)
+		}
+		return say(tx, chat, message)
 	})
 }
 

@@ -45,6 +45,28 @@ func paidCost(result openAIResult, where string) int64 {
 	return int64(math.Round(*result.Cost * float64(nanoUSD)))
 }
 
+func (a *app) hasCredits(ctx context.Context, user int64) (bool, error) {
+	var enough bool
+	err := a.db.QueryRowContext(ctx, "SELECT coalesce(sum(delta),0)>0 FROM credit_entries WHERE user_id=?", user).Scan(&enough)
+	return enough, err
+}
+
+func (a *app) tryAI(user int64) (release func(), ok bool) {
+	select {
+	case a.aiSlots <- struct{}{}:
+	default:
+		return nil, false
+	}
+	if _, busy := a.aiUsers.LoadOrStore(user, struct{}{}); busy {
+		<-a.aiSlots
+		return nil, false
+	}
+	return func() {
+		a.aiUsers.Delete(user)
+		<-a.aiSlots
+	}, true
+}
+
 func (a *app) prepareFile(ctx context.Context, c chatState, id, source int64, prep preparation) (bool, error) {
 	file := prep.Attachments[prep.Next]
 	var fileData string
@@ -57,7 +79,7 @@ func (a *app) prepareFile(ctx context.Context, c chatState, id, source int64, pr
 		logger.Error("Skip attachment chat=%s inbox=%d part=%s (type=%s, err=%v)", c.external, source, file.Part, file.ContentType, err)
 		prep.Next++
 		prep.Failures = 0
-		return true, a.savePreparation(ctx, id, prep, 0, "", file.Part)
+		return true, a.savePreparation(ctx, id, prep, file.Part, nil)
 	}
 	payload, err := base64.StdEncoding.DecodeString(fileData)
 	if err != nil {
@@ -68,13 +90,15 @@ func (a *app) prepareFile(ctx context.Context, c chatState, id, source int64, pr
 		logger.Error("Skip attachment chat=%s inbox=%d part=%s: %v", c.external, source, file.Part, err)
 		prep.Next++
 		prep.Failures = 0
-		return true, a.savePreparation(ctx, id, prep, 0, "", file.Part)
+		return true, a.savePreparation(ctx, id, prep, file.Part, nil)
 	}
-	select {
-	case a.aiSlots <- struct{}{}:
-		defer func() { <-a.aiSlots }()
-	default:
+	release, ok := a.tryAI(c.user)
+	if !ok {
 		return false, nil
+	}
+	defer release()
+	if enough, err := a.hasCredits(ctx, c.user); err != nil || !enough {
+		return err == nil, err
 	}
 	pending, err := a.hasIncoming(ctx, c.id)
 	if err != nil || pending {
@@ -87,7 +111,7 @@ func (a *app) prepareFile(ctx context.Context, c chatState, id, source int64, pr
 	save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	var cost int64
-	var transcript string
+	var transcript *transcription
 	if callErr == nil && use == "image" {
 		var uploaded struct {
 			ID        string `json:"id"`
@@ -118,13 +142,13 @@ func (a *app) prepareFile(ctx context.Context, c chatState, id, source int64, pr
 			callErr = errors.New("transcription returned no text")
 		}
 		if callErr == nil {
-			transcript = strings.TrimSpace(*transcribed.Text)
-			if transcript != "" {
+			transcript = &transcription{text: strings.TrimSpace(*transcribed.Text), cost: cost}
+			if transcript.text != "" {
 				prep.Transcripts++
 				if prep.Text != "" {
 					prep.Text += "\n"
 				}
-				prep.Text += transcript
+				prep.Text += transcript.text
 			}
 		}
 	}
@@ -156,8 +180,8 @@ func (a *app) prepareFile(ctx context.Context, c chatState, id, source int64, pr
 	}
 	prep.Next++
 	prep.Failures = 0
-	err = a.savePreparation(save, id, prep, cost, transcript, "")
-	if err == nil && transcript != "" {
+	err = a.savePreparation(save, id, prep, "", transcript)
+	if err == nil && transcript != nil {
 		a.notify()
 	}
 	return true, err
@@ -222,6 +246,7 @@ type aiRequest struct {
 	images         map[string]bool
 	last           int64
 	prepCost       int64
+	hasTranscripts bool
 	includedReady  []int64
 	messages       int
 	newMessages    int
@@ -272,6 +297,7 @@ func (a *app) buildAIRequest(ctx context.Context, c chatState) (aiRequest, error
 			row.items = items
 			if row.state == "ready" && len(items) > 0 {
 				result.newAttachments += imageCount + prep.Transcripts
+				result.hasTranscripts = result.hasTranscripts || prep.Transcripts > 0
 			}
 		}
 		if row.state == "ready" && len(row.items) > 0 {
@@ -409,11 +435,13 @@ func (a *app) generate(ctx context.Context, c chatState) (bool, error) {
 			return err
 		})
 	}
-	select {
-	case a.aiSlots <- struct{}{}:
-		defer func() { <-a.aiSlots }()
-	default:
+	release, ok := a.tryAI(c.user)
+	if !ok {
 		return false, nil
+	}
+	defer release()
+	if enough, err := a.hasCredits(ctx, c.user); err != nil || !enough {
+		return err == nil, err
 	}
 	started, err := a.db.ExecContext(ctx, `UPDATE chats SET generating_at=? WHERE id=?
 		AND NOT EXISTS(SELECT 1 FROM messenger_inbox WHERE chat_id=? AND
@@ -748,8 +776,7 @@ func (a *app) finishGeneration(ctx context.Context, c chatState, req aiRequest, 
 		return err
 	}
 	total := cost + req.prepCost
-	credits := (total/nanoUSD)*a.cfg.creditsPerUSD +
-		((total%nanoUSD)*a.cfg.creditsPerUSD+nanoUSD-1)/nanoUSD
+	credits := a.creditsForCost(total)
 	err = a.transact(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.Exec(`INSERT INTO ai_input(chat_id,dialog_no,reply_to_ai_input_id,
 			role,state,input_json,cost_nano,created_at) VALUES(?,?,?,'assistant','in_history',?,?,?)`,
@@ -768,7 +795,11 @@ func (a *app) finishGeneration(ctx context.Context, c chatState, req aiRequest, 
 			return err
 		}
 		if a.cfg.showCredits {
-			text += fmt.Sprintf("\n\n💜 Списано: %d кредитов · Осталось: %d", credits, current)
+			label := "Списано"
+			if req.hasTranscripts && req.prepCost == 0 {
+				label = "Списано за ответ"
+			}
+			text += fmt.Sprintf("\n\n💜 %s: %s · Осталось: %d", label, creditAmount(credits), current)
 		}
 		if err := say(tx, c.id, text); err != nil {
 			return err
@@ -787,4 +818,22 @@ func (a *app) finishGeneration(ctx context.Context, c chatState, req aiRequest, 
 		a.notify()
 	}
 	return err
+}
+
+func (a *app) creditsForCost(cost int64) int64 {
+	return (cost/nanoUSD)*a.cfg.creditsPerUSD +
+		((cost%nanoUSD)*a.cfg.creditsPerUSD+nanoUSD-1)/nanoUSD
+}
+
+func creditAmount(credits int64) string {
+	noun := "кредитов"
+	if credits%100 < 11 || credits%100 > 14 {
+		switch credits % 10 {
+		case 1:
+			noun = "кредит"
+		case 2, 3, 4:
+			noun = "кредита"
+		}
+	}
+	return fmt.Sprintf("%d %s", credits, noun)
 }
