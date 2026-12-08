@@ -27,6 +27,7 @@ type config struct {
 }
 
 type app struct {
+	agent    map[string]any
 	packages []creditPackage
 	cfg      config
 	db       *sql.DB
@@ -91,6 +92,10 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("load credit-packages.json: %w", err)
 	}
+	agent, err := loadAgent()
+	if err != nil {
+		return fmt.Errorf("load agent.yml: %w", err)
+	}
 	if err := os.MkdirAll(filepath.Dir(cfg.dbPath), 0755); err != nil {
 		return err
 	}
@@ -103,6 +108,7 @@ func run() error {
 		return err
 	}
 	a := &app{
+		agent:    agent,
 		packages: packages,
 		cfg:      cfg, db: db, aiSlots: make(chan struct{}, parallel), wake: make(chan struct{}, 1),
 		client: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {

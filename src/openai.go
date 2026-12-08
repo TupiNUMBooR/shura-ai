@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"mime"
 	"mime/multipart"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	logger "github.com/tupinumboor/go-logger"
+	"go.yaml.in/yaml/v4"
 )
 
 const (
@@ -253,6 +255,24 @@ type aiRequest struct {
 	newAttachments int
 }
 
+func loadAgent() (map[string]any, error) {
+	raw, err := assets.ReadFile("agent.yml")
+	if err != nil {
+		return nil, err
+	}
+	var agent map[string]any
+	if err := yaml.Load(raw, &agent); err != nil {
+		return nil, err
+	}
+	if len(agent) == 0 {
+		return nil, errors.New("empty agent config")
+	}
+	if _, err := json.Marshal(agent); err != nil {
+		return nil, err
+	}
+	return agent, nil
+}
+
 func (a *app) buildAIRequest(ctx context.Context, c chatState) (aiRequest, error) {
 	result := aiRequest{images: make(map[string]bool)}
 	rows, err := a.db.QueryContext(ctx, `SELECT id,role,state,input_json,prep_json,cost_nano
@@ -339,14 +359,7 @@ func (a *app) buildAIRequest(ctx context.Context, c chatState) (aiRequest, error
 			items = append(items, item)
 		}
 	}
-	raw, err := assets.ReadFile("agent.json")
-	if err != nil {
-		return result, err
-	}
-	var agent map[string]any
-	if err := json.Unmarshal(raw, &agent); err != nil {
-		return result, err
-	}
+	agent := maps.Clone(a.agent)
 	agent["input"] = items
 	agent["include"] = []string{"reasoning.encrypted_content"}
 	result.body, err = json.Marshal(agent)

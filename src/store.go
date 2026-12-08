@@ -14,7 +14,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-//go:embed schema.sql agent.json credit-packages.json
+//go:embed schema.sql agent.yml credit-packages.json
 var assets embed.FS
 
 func openStore(path string) (*sql.DB, error) {

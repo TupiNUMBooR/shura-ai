@@ -61,6 +61,10 @@ func (p *testPlatform) text(chat string) string {
 
 func testApp(t *testing.T, gateway http.HandlerFunc, platform http.HandlerFunc) (*app, *httptest.Server) {
 	t.Helper()
+	agent, err := loadAgent()
+	if err != nil {
+		t.Fatal(err)
+	}
 	packages, err := loadCreditPackages()
 	if err != nil {
 		t.Fatal(err)
@@ -75,6 +79,7 @@ func testApp(t *testing.T, gateway http.HandlerFunc, platform http.HandlerFunc) 
 	messenger := httptest.NewServer(platform)
 	t.Cleanup(messenger.Close)
 	a := &app{
+		agent:    agent,
 		packages: packages,
 		cfg: config{gatewayID: "max-main", messenger: messenger.URL, openAI: upstream.URL,
 			yookassa: upstream.URL, npd: upstream.URL, shop: true, welcomeCredits: 1000,
@@ -801,7 +806,7 @@ func TestRestartAfterCommittedReply(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { reopened.Close() })
-	restarted := &app{cfg: a.cfg, db: reopened, client: a.client, packages: a.packages,
+	restarted := &app{cfg: a.cfg, db: reopened, client: a.client, packages: a.packages, agent: a.agent,
 		aiSlots: make(chan struct{}, 4), wake: make(chan struct{}, 1)}
 	startWorkers(t, restarted)
 	await(t, "sending committed reply", func() bool { return p.text("chat") == "сохранено" })

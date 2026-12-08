@@ -4,6 +4,7 @@ go 1.27.0
 
 require (
 	github.com/tupinumboor/go-logger v1.0.0
+	go.yaml.in/yaml/v4 v4.0.0
 	modernc.org/sqlite v1.34.5
 )
 
