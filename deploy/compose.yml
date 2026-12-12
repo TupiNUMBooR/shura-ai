@@ -65,6 +65,8 @@ services:
       - NET_ADMIN
     devices:
       - /dev/net/tun:/dev/net/tun
+    sysctls:
+      net.ipv4.conf.all.src_valid_mark: "1"
     volumes:
       - tailscale_state:/var/lib/tailscale
     environment:
