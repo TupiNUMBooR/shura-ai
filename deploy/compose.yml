@@ -76,6 +76,7 @@ services:
       TS_EXTRA_ARGS: "--exit-node=${TS_EXIT_NODE:?} --exit-node-allow-lan-access --shields-up"
       TS_ENABLE_HEALTH_CHECK: "true"
       TS_LOCAL_ADDR_PORT: 127.0.0.1:9002
+      TS_DEBUG_FIREWALL_MODE: "auto"
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9002/healthz"]
       interval: 5s
