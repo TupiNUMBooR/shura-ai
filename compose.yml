@@ -67,7 +67,7 @@ services:
     restart: unless-stopped
     environment:
       OPENAI_API_KEY: ${OPENAI_API_KEY:?}
-      DEBUG_LOGS: "true"
+      DEBUG_LOGS: "false"
     network_mode: "service:vpn"
     depends_on:
       vpn:
