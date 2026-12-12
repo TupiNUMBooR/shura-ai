@@ -48,15 +48,14 @@ func paidCost(result openAIResult, where string) int64 {
 	return int64(math.Round(*result.Cost * float64(nanoUSD)))
 }
 
-func (r openAIResult) webSearchCost() *int64 {
-	var breakdown struct {
-		WebSearch *float64 `json:"web_search"`
-	}
+func (r openAIResult) toolCost(tool string) *int64 {
+	var breakdown map[string]json.RawMessage
+	var fee *float64
 	if r.Cost == nil || *r.Cost > 1000000 || json.Unmarshal(r.CostBreakdown, &breakdown) != nil ||
-		breakdown.WebSearch == nil || *breakdown.WebSearch < 0 || *breakdown.WebSearch > *r.Cost {
+		json.Unmarshal(breakdown[tool], &fee) != nil || fee == nil || *fee < 0 || *fee > *r.Cost {
 		return nil
 	}
-	cost := int64(math.Round(*breakdown.WebSearch * float64(nanoUSD)))
+	cost := int64(math.Round(*fee * float64(nanoUSD)))
 	return &cost
 }
 
@@ -261,7 +260,6 @@ type aiRequest struct {
 	images         map[string]bool
 	last           int64
 	prepCost       int64
-	hasTranscripts bool
 	includedReady  []int64
 	messages       int
 	newMessages    int
@@ -330,7 +328,6 @@ func (a *app) buildAIRequest(ctx context.Context, c chatState) (aiRequest, error
 			row.items = items
 			if row.state == "ready" && len(items) > 0 {
 				result.newAttachments += imageCount + prep.Transcripts
-				result.hasTranscripts = result.hasTranscripts || prep.Transcripts > 0
 			}
 		}
 		if row.state == "ready" && len(row.items) > 0 {
@@ -516,7 +513,8 @@ func (a *app) generate(ctx context.Context, c chatState) (bool, error) {
 		if callErr == nil {
 			cost = paidCost(result, fmt.Sprintf("response input=%d", request.last))
 			output, callErr = readAIOutput(result.Response)
-			output.webSearchCost = result.webSearchCost()
+			output.webSearchCost = result.toolCost("web_search")
+			output.imageCost = result.toolCost("image_generation")
 		}
 	}
 	if callErr != nil {
@@ -564,8 +562,10 @@ func openAIError(raw []byte, cause error) error {
 type aiOutput struct {
 	items         []json.RawMessage
 	text          string
+	files         []outgoingFile
 	webSearch     bool
 	webSearchCost *int64
+	imageCost     *int64
 }
 
 func readAIOutput(raw []byte) (aiOutput, error) {
@@ -583,7 +583,8 @@ func readAIOutput(raw []byte) (aiOutput, error) {
 	var text []string
 	for _, rawItem := range response.Output {
 		var item struct {
-			Type    string `json:"type"`
+			Type    string          `json:"type"`
+			Result  json.RawMessage `json:"result"`
 			Content []struct {
 				Type        string        `json:"type"`
 				Text        string        `json:"text"`
@@ -596,6 +597,22 @@ func readAIOutput(raw []byte) (aiOutput, error) {
 		}
 		if item.Type == "web_search_call" {
 			output.webSearch = true
+		}
+		if item.Type == "image_generation_call" && len(item.Result) != 0 {
+			var data []byte
+			if err := json.Unmarshal(item.Result, &data); err != nil {
+				return aiOutput{}, fmt.Errorf("decode generated image: %w", err)
+			}
+			if len(data) == 0 {
+				continue
+			}
+			file, err := normalizeVisionImage(attachment{}, data)
+			if err != nil {
+				return aiOutput{}, fmt.Errorf("read generated image: %w", err)
+			}
+			output.files = append(output.files, outgoingFile{
+				Filename: file.Filename, ContentType: file.ContentType, Data: data,
+			})
 		}
 		if item.Type != "message" {
 			continue
@@ -610,8 +627,19 @@ func readAIOutput(raw []byte) (aiOutput, error) {
 		}
 	}
 	output.text = strings.Join(text, "\n")
-	if strings.TrimSpace(output.text) == "" {
-		return aiOutput{}, errors.New("OpenAI response has no text")
+	if len(output.files) != 0 {
+		// Image bytes belong to the outbox. Keep a text turn for subsequent Responses requests.
+		historyText := strings.TrimSpace(output.text)
+		if historyText == "" {
+			historyText = "Я отправила изображение."
+		}
+		history, err := json.Marshal(map[string]string{"type": "message", "role": "assistant", "content": historyText})
+		if err != nil {
+			return aiOutput{}, err
+		}
+		output.items = []json.RawMessage{history}
+	} else if strings.TrimSpace(output.text) == "" {
+		return aiOutput{}, errors.New("OpenAI response has no text or image")
 	}
 	return output, nil
 }
@@ -835,20 +863,12 @@ func (a *app) finishGeneration(ctx context.Context, c chatState, req aiRequest, 
 		}
 		text := output.text
 		if a.cfg.showCredits {
-			label := "Списано"
-			if req.hasTranscripts && req.prepCost == 0 {
-				label = "Списано за ответ"
+			if strings.TrimSpace(text) != "" {
+				text += "\n\n"
 			}
-			text += fmt.Sprintf("\n\n💜 %s: %s · Осталось: %d", label, creditAmount(credits), current)
-			if output.webSearchCost != nil || output.webSearch {
-				text += "\n🔎 Веб-поиск"
-				if output.webSearchCost != nil {
-					searchCredits := credits - a.creditsForCost(total-*output.webSearchCost)
-					text += " · " + creditAmount(searchCredits) + " из общего списания"
-				}
-			}
+			text += a.generationCharges(output, cost, req.prepCost, current)
 		}
-		if err := enqueue(tx, c.id, outgoingMessage{Text: text, TextFormat: "markdown"}); err != nil {
+		if err := enqueue(tx, c.id, outgoingMessage{Text: text, TextFormat: "markdown", Files: output.files}); err != nil {
 			return err
 		}
 		if current <= 0 {
@@ -865,6 +885,59 @@ func (a *app) finishGeneration(ctx context.Context, c chatState, req aiRequest, 
 		a.notify()
 	}
 	return err
+}
+
+func (a *app) generationCharges(output aiOutput, cost, prepCost, balance int64) string {
+	tools := []struct {
+		label string
+		cost  *int64
+		used  bool
+	}{
+		{"🎨 Генерация картинки", output.imageCost, output.imageCost != nil || len(output.files) != 0},
+		{"🔎 Веб-поиск", output.webSearchCost, output.webSearchCost != nil || output.webSearch},
+	}
+	remainder, complete := cost, true
+	for i := range tools {
+		tool := &tools[i]
+		if !tool.used {
+			continue
+		}
+		if tool.cost == nil || *tool.cost > remainder {
+			tool.cost = nil
+			complete = false
+			continue
+		}
+		remainder -= *tool.cost
+	}
+
+	var lines []string
+	var subtotal int64
+	addCharge := func(label string, cost int64) {
+		// Round the cumulative total so the displayed charges sum to the actual debit.
+		before := a.creditsForCost(subtotal)
+		subtotal += cost
+		lines = append(lines, label+": "+creditAmount(a.creditsForCost(subtotal)-before))
+	}
+	if complete {
+		addCharge("💬 Генерация текста", remainder)
+	} else {
+		addCharge("Списано без разбивки", remainder)
+	}
+	for _, tool := range tools {
+		if !tool.used {
+			continue
+		}
+		if tool.cost == nil {
+			lines = append(lines, tool.label+": стоимость недоступна")
+			continue
+		}
+		addCharge(tool.label, *tool.cost)
+	}
+	if prepCost > 0 {
+		addCharge("Подготовка вложений", prepCost)
+	}
+	lines = append(lines, fmt.Sprintf("💜 Осталось: %d", balance))
+	return strings.Join(lines, "\n")
 }
 
 func (a *app) creditsForCost(cost int64) int64 {

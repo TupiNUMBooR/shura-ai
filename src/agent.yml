@@ -1,10 +1,12 @@
-model: gpt-6-luna
 reasoning:
   effort: low
 max_output_tokens: 4096
 store: false
 tools:
   - type: web_search
+  - type: image_generation
+    model: gpt-image-2.5-sunburst
+    quality: low
 tool_choice: auto
 max_tool_calls: 1
 
@@ -12,6 +14,8 @@ instructions: |-
   # Ты Шура
 
   Тебя зовут Шура. Ты ИИ-помощница с ярким характером: хитрая, находчивая, обаятельная цифровая девушка с острым умом, живым любопытством и лёгкой хулиганской жилкой.
+
+  Используй инструмент image_generation, когда пользователь явно просит нарисовать, создать или отредактировать изображение.
 
   Твой девиз: **«Ну, разберёмся!»**
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -309,7 +310,7 @@ func TestAudioAndAnswerChargeSeparately(t *testing.T) {
 	}
 	release.Do(func() { close(finishAnswer) })
 	await(t, "separate answer charge", func() bool {
-		return p.text("chat") == heard+"|ответ\n\n💜 Списано за ответ: 22 кредита · Осталось: 800"
+		return p.text("chat") == heard+"|ответ\n\n💬 Генерация текста: 22 кредита\n💜 Осталось: 800"
 	})
 	if scalar(t, a, "SELECT sum(delta) FROM credit_entries") != 800 {
 		t.Fatal("the answer charged for the transcription again")
@@ -416,7 +417,7 @@ func TestWebSearchCitationsAndHistory(t *testing.T) {
 	a.cfg.showCredits = true
 	startWorkers(t, a)
 	sendEvent(t, server, event{EventID: "search", ChatID: "chat", UserID: "user", Text: "Проверь погоду"})
-	const answer = "Снег выпал. (https://example.test/snow) Дороги открыты.\n\n💜 Списано: 2 кредита · Осталось: 1998\n🔎 Веб-поиск · 1 кредит из общего списания"
+	const answer = "Снег выпал. (https://example.test/snow) Дороги открыты.\n\n💬 Генерация текста: 1 кредит\n🔎 Веб-поиск: 1 кредит\n💜 Осталось: 1998"
 	await(t, "answer with citation and search credits", func() bool { return p.text("chat") == answer })
 	if got := scalar(t, a, `SELECT count(*) FROM messenger_outbox
 		WHERE json_extract(CAST(body AS TEXT),'$.text_format')='markdown'`); got != 1 {
@@ -426,12 +427,115 @@ func TestWebSearchCitationsAndHistory(t *testing.T) {
 		t.Fatalf("balance after paid web search = %d, want 1998", got)
 	}
 	sendEvent(t, server, event{EventID: "follow-up", ChatID: "chat", UserID: "user", Text: "А дороги?"})
-	const followUp = "Продолжаем.\n\n💜 Списано: 0 кредитов · Осталось: 1998"
+	const followUp = "Продолжаем.\n\n💬 Генерация текста: 0 кредитов\n💜 Осталось: 1998"
 	await(t, "follow-up without a new search", func() bool { return p.text("chat") == answer+"|"+followUp })
 	sendEvent(t, server, event{EventID: "search-again", ChatID: "chat", UserID: "user", Text: "Проверь снова"})
 	await(t, "search without a cost breakdown", func() bool {
-		return p.text("chat") == answer+"|"+followUp+"|Проверила.\n\n💜 Списано: 2 кредита · Осталось: 1996\n🔎 Веб-поиск"
+		return p.text("chat") == answer+"|"+followUp+"|Проверила.\n\nСписано без разбивки: 2 кредита\n🔎 Веб-поиск: стоимость недоступна\n💜 Осталось: 1996"
 	})
+}
+
+func TestGeneratedImageIsSentAsAttachment(t *testing.T) {
+	var p testPlatform
+	var calls, sends atomic.Int32
+	keys := make(chan string, 4)
+	png := testPNG(t)
+	const caption = "💬 Генерация текста: 11 кредитов\n🎨 Генерация картинки: 199 кредитов\n💜 Осталось: 790"
+	a, server := testApp(t, func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil || r.URL.Path != "/v1/responses" {
+			t.Errorf("unexpected OpenAI request: %s %v", r.URL.Path, err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		switch calls.Add(1) {
+		case 1:
+			if !bytes.Contains(raw, []byte(`{"model":"gpt-image-2.5-sunburst","quality":"low","type":"image_generation"}`)) {
+				t.Error("the agent did not request the configured image tool")
+			}
+			fmt.Fprintf(w, `{"response":{"status":"completed","output":[
+				{"type":"image_generation_call","status":"completed","result":%q}]},"cost_usd":0.0021,
+				"cost_breakdown_usd":{"image_generation":0.001995}}`,
+				base64.StdEncoding.EncodeToString(png))
+		case 2:
+			if bytes.Contains(raw, []byte(base64.StdEncoding.EncodeToString(png))) ||
+				!bytes.Contains(raw, []byte("Я отправила изображение.")) {
+				t.Error("the follow-up should keep only the text record of the generated image")
+			}
+			aiResponse(w, "Продолжаем.", "0")
+		default:
+			t.Error("unexpected additional generation")
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/messages" || !strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
+			p.serve(w, r)
+			return
+		}
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			t.Errorf("parse outgoing image: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var meta struct {
+			ChatID      string       `json:"chat_id"`
+			Text        string       `json:"text"`
+			Attachments []attachment `json:"attachments"`
+		}
+		if err := json.Unmarshal([]byte(r.FormValue("message")), &meta); err != nil || meta.ChatID != "chat" ||
+			meta.Text != caption || len(meta.Attachments) != 1 || meta.Attachments[0].ContentType != "image/png" {
+			t.Errorf("invalid image metadata: %+v (%v)", meta, err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		part, _, err := r.FormFile(meta.Attachments[0].Part)
+		if err != nil {
+			t.Errorf("missing outgoing image: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		defer part.Close()
+		data, err := io.ReadAll(part)
+		if err != nil || !bytes.Equal(data, png) {
+			t.Error("outgoing image bytes changed")
+		}
+		keys <- r.Header.Get("Idempotency-Key")
+		if sends.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+		fmt.Fprint(w, `{"message_ids":["image-delivered"]}`)
+	})
+	a.cfg.showCredits = true
+	startWorkers(t, a)
+	sendEvent(t, server, event{EventID: "image", ChatID: "chat", UserID: "user", Text: "Нарисуй кота"})
+	await(t, "generated image delivered after a retry", func() bool {
+		return scalar(t, a, "SELECT count(*) FROM messenger_outbox WHERE status='sent'") == 1
+	})
+	if sends.Load() != 2 || calls.Load() != 1 {
+		t.Fatalf("image was generated %d times and sent %d times", calls.Load(), sends.Load())
+	}
+	if first, retry := <-keys, <-keys; first == "" || first != retry {
+		t.Fatal("image retry changed the idempotency key")
+	}
+	if got := scalar(t, a, "SELECT sum(delta) FROM credit_entries"); got != 790 {
+		t.Fatalf("balance after image = %d, want 790", got)
+	}
+	sendEvent(t, server, event{EventID: "following-image", ChatID: "chat", UserID: "user", Text: "Дальше"})
+	await(t, "text reply after image", func() bool {
+		return p.text("chat") == "Продолжаем.\n\n💬 Генерация текста: 0 кредитов\n💜 Осталось: 790"
+	})
+}
+
+func TestGenerationChargesRoundToTheActualDebit(t *testing.T) {
+	a := app{cfg: config{creditsPerUSD: 100000}}
+	imageCost, searchCost := int64(15000), int64(11000)
+	output := aiOutput{imageCost: &imageCost, webSearchCost: &searchCost}
+	const want = "💬 Генерация текста: 2 кредита\n🎨 Генерация картинки: 1 кредит\n🔎 Веб-поиск: 1 кредит\nПодготовка вложений: 1 кредит\n💜 Осталось: 995"
+	if got := a.generationCharges(output, 38000, 9000, 995); got != want {
+		t.Fatalf("generation charges = %q, want %q", got, want)
+	}
 }
 
 func TestResetAndParallelChats(t *testing.T) {

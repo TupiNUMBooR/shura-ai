@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"mime/multipart"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"slices"
 	"strconv"
@@ -55,11 +57,66 @@ type button struct {
 }
 
 type outgoingMessage struct {
-	ChatID      string     `json:"chat_id,omitempty"`
-	Text        string     `json:"text"`
-	TextFormat  string     `json:"text_format,omitempty"`
-	LinkPreview string     `json:"link_preview,omitempty"`
-	Buttons     [][]button `json:"buttons,omitempty"`
+	ChatID      string         `json:"chat_id,omitempty"`
+	Text        string         `json:"text"`
+	TextFormat  string         `json:"text_format,omitempty"`
+	LinkPreview string         `json:"link_preview,omitempty"`
+	Buttons     [][]button     `json:"buttons,omitempty"`
+	Files       []outgoingFile `json:"files,omitempty"`
+}
+
+type outgoingFile struct {
+	Filename    string `json:"filename"`
+	ContentType string `json:"content_type"`
+	Data        []byte `json:"data"`
+}
+
+func encodeOutgoingMessage(message outgoingMessage) ([]byte, string, error) {
+	files := message.Files
+	if len(files) == 0 {
+		body, err := json.Marshal(message)
+		return body, "application/json", err
+	}
+	message.Files = nil
+	envelope := struct {
+		outgoingMessage
+		Attachments []attachment `json:"attachments"`
+	}{outgoingMessage: message}
+	for i, file := range files {
+		envelope.Attachments = append(envelope.Attachments, attachment{
+			Part: fmt.Sprintf("file_%d", i+1), Filename: file.Filename, ContentType: file.ContentType,
+		})
+	}
+	var buf bytes.Buffer
+	writer := multipart.NewWriter(&buf)
+	meta, err := writer.CreatePart(textproto.MIMEHeader{
+		"Content-Disposition": {`form-data; name="message"`},
+		"Content-Type":        {"application/json"},
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	if err := json.NewEncoder(meta).Encode(envelope); err != nil {
+		return nil, "", err
+	}
+	for i, file := range files {
+		header := textproto.MIMEHeader{}
+		header.Set("Content-Disposition", mime.FormatMediaType("form-data", map[string]string{
+			"name": envelope.Attachments[i].Part, "filename": file.Filename,
+		}))
+		header.Set("Content-Type", file.ContentType)
+		part, err := writer.CreatePart(header)
+		if err != nil {
+			return nil, "", err
+		}
+		if _, err := part.Write(file.Data); err != nil {
+			return nil, "", err
+		}
+	}
+	if err := writer.Close(); err != nil {
+		return nil, "", err
+	}
+	return buf.Bytes(), writer.FormDataContentType(), nil
 }
 
 func (a *app) routes() http.Handler {
@@ -258,12 +315,12 @@ func (a *app) runOutbox(ctx context.Context, chat string) error {
 		return err
 	}
 	message.ChatID = external
-	body, err = json.Marshal(message)
+	payload, contentType, err := encodeOutgoingMessage(message)
 	if err != nil {
 		return err
 	}
 	body, status, sendErr := a.request(ctx, messengerSendTimeout, a.cfg.messenger, "/v1/messages",
-		messageKey, "application/json", bytes.NewReader(body))
+		messageKey, contentType, bytes.NewReader(payload))
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
