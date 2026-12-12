@@ -70,12 +70,12 @@ services:
     environment:
       OPENAI_API_KEY: ${OPENAI_API_KEY:?}
       DEBUG_LOGS: "false"
-    network_mode: "service:vpn"
+    network_mode: "service:tailscale"
     depends_on:
-      vpn:
+      tailscale:
         condition: service_healthy
 
-  vpn:
+  tailscale:
     image: tailscale/tailscale:latest
     restart: unless-stopped
     cap_add:
