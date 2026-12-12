@@ -2,13 +2,25 @@
 # server-ssh.sh
 set -euo pipefail
 
+# === functions ===
+usage() {
+  echo "Usage: $0"
+  echo "Open a remote shell in the deployment directory."
+}
+
+# === help ===
 if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
-  cat -- "${BASH_SOURCE[0]}"
-  exit
+  usage
+  exit 0
 fi
 
+# === variables ===
 source ./.env
 
+# === checks ===
 : "${SSH_ADDRESS:?}"
+: "${REMOTE_DIR:?}"
 
-exec ssh -- "$SSH_ADDRESS" "$@"
+# === main ===
+printf -v remote_dir "'%s'" "${REMOTE_DIR//\'/\'\\\'\'}"
+exec ssh -t -- "$SSH_ADDRESS" "cd $remote_dir && exec \"\${SHELL:-/bin/sh}\" -i"

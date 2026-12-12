@@ -49,13 +49,31 @@ NPD_INN=
 NPD_PASSWORD=
 ```
 
-В `TS_AUTHKEY` укажи ключ регистрации устройства в своей сети Tailscale. В `TS_EXIT_NODE` укажи Tailscale IP или имя устройства, настроенного как exit node. Ключ используется при первой регистрации. Состояние контейнера сохраняется в томе `tailscale_state`. Для сервера заполни эти же поля в `deploy/.env`. Для локального запуска и сервера можно создать по отдельному одноразовому ключу. [Настройки Docker](https://tailscale.com/docs/features/containers/docker/docker-params) · [Выбор exit node](https://tailscale.com/docs/features/exit-nodes/use)
-
 Запусти:
 
 ```bash
 tools/run.sh
 ```
+
+## Деплой
+
+Укажи сервер и абсолютный путь к каталогу проекта в корневом `.env`.
+
+```dotenv
+SSH_ADDRESS=user@server
+REMOTE_DIR=/opt/shura-ai
+```
+
+Заполни серверные переменные в `deploy/.env`. Если файл `.env` уже есть на сервере, его можно использовать и без локальной копии `deploy/.env`.
+
+```bash
+bash tools/server-deploy.sh
+```
+
+Скрипт переносит `deploy/compose.yml` и, если есть, `deploy/.env`. Затем скачивает образы, перезапускает сервисы и показывает логи. После выхода из просмотра логов открывается оболочка в каталоге деплоя.
+
+- `bash tools/server-ssh.sh` открывает оболочку в каталоге деплоя. В ней можно выполнить `docker compose logs -f --tail=200` или `docker compose down`.
+- `bash tools/server-sftp.sh` открывает SFTP в каталоге деплоя. Например, `get -R data` скачает папку `data` в локальный подкаталог `user/` с отметкой времени.
 
 ---
 ![](docs/artwork/avatar.debug.jpg)
