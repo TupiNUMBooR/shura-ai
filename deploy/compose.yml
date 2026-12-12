@@ -17,6 +17,7 @@ services:
       OPENAI_GATEWAY_URL: http://openai-gateway:8080
       YOOKASSA_GATEWAY_URL: http://yookassa-gateway:8080
       NPD_GATEWAY_URL: http://npd-gateway:8080
+    user: "${USER_ID:-0}:${GROUP_ID:-0}"
     volumes:
       - ./data:/data
 
@@ -43,6 +44,7 @@ services:
       MESSENGER_CALLBACK_URL: http://shura-ai:8080/v1/events/messenger
       CALLBACK_RETENTION: "24h"
       SEND_RETENTION: "24h"
+    user: "${USER_ID:-0}:${GROUP_ID:-0}"
     volumes:
       - ./data:/data
 
@@ -92,6 +94,7 @@ services:
       YOOKASSA_SECRET_KEY: ${YOOKASSA_SECRET_KEY:?}
       YOOKASSA_RETURN_URL: https://web.max.ru/829005994
       YOOKASSA_CALLBACK_URL: http://shura-ai:8080/v1/events/payment
+    user: "${USER_ID:-0}:${GROUP_ID:-0}"
     volumes:
       - ./data:/data
 
