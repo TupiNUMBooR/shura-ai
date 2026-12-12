@@ -395,7 +395,7 @@ func TestWebSearchCitationsAndHistory(t *testing.T) {
 					{"type":"url_citation","end_index":11,"url":"https://example.test/snow"},
 					{"type":"url_citation","end_index":11,"url":"https://example.test/snow"},
 					{"type":"url_citation","end_index":11,"url":"file:///invalid"}
-				]}]}]},"cost_usd":0.01002}`)
+				]}]}]},"cost_usd":0.01002,"cost_breakdown_usd":{"web_search":0.01}}`)
 		case 2:
 			if len(request.Input) != 4 || request.Input[1].Type != "web_search_call" ||
 				request.Input[2].Type != "message" ||
@@ -403,25 +403,35 @@ func TestWebSearchCitationsAndHistory(t *testing.T) {
 				t.Errorf("follow-up lost or rewrote search history: %+v", request.Input)
 			}
 			aiResponse(w, "Продолжаем.", "0")
+		case 3:
+			fmt.Fprint(w, `{"response":{"status":"completed","output":[{"type":"web_search_call"},
+				{"type":"message","content":[{"type":"output_text","text":"Проверила."}]}]},"cost_usd":0.01002}`)
 		default:
 			t.Error("unexpected extra Responses call")
 			w.WriteHeader(http.StatusBadRequest)
 		}
 	}, p.serve)
 	a.cfg.welcomeCredits = 2000
+	a.cfg.creditsPerUSD = 101
+	a.cfg.showCredits = true
 	startWorkers(t, a)
 	sendEvent(t, server, event{EventID: "search", ChatID: "chat", UserID: "user", Text: "Проверь погоду"})
-	const answer = "Снег выпал. (https://example.test/snow) Дороги открыты."
-	await(t, "answer with an inline citation", func() bool { return p.text("chat") == answer })
+	const answer = "Снег выпал. (https://example.test/snow) Дороги открыты.\n\n💜 Списано: 2 кредита · Осталось: 1998\n🔎 Веб-поиск · 1 кредит из общего списания"
+	await(t, "answer with citation and search credits", func() bool { return p.text("chat") == answer })
 	if got := scalar(t, a, `SELECT count(*) FROM messenger_outbox
 		WHERE json_extract(CAST(body AS TEXT),'$.text_format')='markdown'`); got != 1 {
 		t.Fatalf("Markdown replies in the outbox = %d, want 1", got)
 	}
-	if got := scalar(t, a, "SELECT sum(delta) FROM credit_entries"); got != 998 {
-		t.Fatalf("balance after paid web search = %d, want 998", got)
+	if got := scalar(t, a, "SELECT sum(delta) FROM credit_entries"); got != 1998 {
+		t.Fatalf("balance after paid web search = %d, want 1998", got)
 	}
 	sendEvent(t, server, event{EventID: "follow-up", ChatID: "chat", UserID: "user", Text: "А дороги?"})
-	await(t, "follow-up after web search", func() bool { return p.text("chat") == answer+"|Продолжаем." })
+	const followUp = "Продолжаем.\n\n💜 Списано: 0 кредитов · Осталось: 1998"
+	await(t, "follow-up without a new search", func() bool { return p.text("chat") == answer+"|"+followUp })
+	sendEvent(t, server, event{EventID: "search-again", ChatID: "chat", UserID: "user", Text: "Проверь снова"})
+	await(t, "search without a cost breakdown", func() bool {
+		return p.text("chat") == answer+"|"+followUp+"|Проверила.\n\n💜 Списано: 2 кредита · Осталось: 1996\n🔎 Веб-поиск"
+	})
 }
 
 func TestResetAndParallelChats(t *testing.T) {

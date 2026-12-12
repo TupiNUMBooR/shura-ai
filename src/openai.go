@@ -31,8 +31,9 @@ const (
 )
 
 type openAIResult struct {
-	Response json.RawMessage `json:"response"`
-	Cost     *float64        `json:"cost_usd"`
+	Response      json.RawMessage `json:"response"`
+	Cost          *float64        `json:"cost_usd"`
+	CostBreakdown json.RawMessage `json:"cost_breakdown_usd"`
 }
 
 func paidCost(result openAIResult, where string) int64 {
@@ -45,6 +46,18 @@ func paidCost(result openAIResult, where string) int64 {
 		return 0
 	}
 	return int64(math.Round(*result.Cost * float64(nanoUSD)))
+}
+
+func (r openAIResult) webSearchCost() *int64 {
+	var breakdown struct {
+		WebSearch *float64 `json:"web_search"`
+	}
+	if r.Cost == nil || *r.Cost > 1000000 || json.Unmarshal(r.CostBreakdown, &breakdown) != nil ||
+		breakdown.WebSearch == nil || *breakdown.WebSearch < 0 || *breakdown.WebSearch > *r.Cost {
+		return nil
+	}
+	cost := int64(math.Round(*breakdown.WebSearch * float64(nanoUSD)))
+	return &cost
 }
 
 func (a *app) hasCredits(ctx context.Context, user int64) (bool, error) {
@@ -496,20 +509,20 @@ func (a *app) generate(ctx context.Context, c chatState) (bool, error) {
 		return true, a.expireImages(save, c, request, raw)
 	}
 	var cost int64
-	var output []json.RawMessage
-	var text string
+	var output aiOutput
 	if callErr == nil {
 		var result openAIResult
 		callErr = json.Unmarshal(raw, &result)
 		if callErr == nil {
 			cost = paidCost(result, fmt.Sprintf("response input=%d", request.last))
-			output, text, callErr = readAIOutput(result.Response)
+			output, callErr = readAIOutput(result.Response)
+			output.webSearchCost = result.webSearchCost()
 		}
 	}
 	if callErr != nil {
 		return true, a.generationFailed(save, c, request.last, cost, openAIError(raw, callErr))
 	}
-	return true, a.finishGeneration(save, c, request, output, text, cost)
+	return true, a.finishGeneration(save, c, request, output, cost)
 }
 
 func openAIError(raw []byte, cause error) error {
@@ -548,17 +561,25 @@ func openAIError(raw []byte, cause error) error {
 	return fmt.Errorf("%w %s", cause, strings.Join(fields, " "))
 }
 
-func readAIOutput(raw []byte) ([]json.RawMessage, string, error) {
+type aiOutput struct {
+	items         []json.RawMessage
+	text          string
+	webSearch     bool
+	webSearchCost *int64
+}
+
+func readAIOutput(raw []byte) (aiOutput, error) {
 	var response struct {
 		Status string            `json:"status"`
 		Output []json.RawMessage `json:"output"`
 	}
 	if err := json.Unmarshal(raw, &response); err != nil {
-		return nil, "", err
+		return aiOutput{}, err
 	}
 	if response.Status != "completed" {
-		return nil, "", fmt.Errorf("OpenAI response status %q", response.Status)
+		return aiOutput{}, fmt.Errorf("OpenAI response status %q", response.Status)
 	}
+	output := aiOutput{items: response.Output}
 	var text []string
 	for _, rawItem := range response.Output {
 		var item struct {
@@ -571,7 +592,10 @@ func readAIOutput(raw []byte) ([]json.RawMessage, string, error) {
 			} `json:"content"`
 		}
 		if err := json.Unmarshal(rawItem, &item); err != nil {
-			return nil, "", err
+			return aiOutput{}, err
+		}
+		if item.Type == "web_search_call" {
+			output.webSearch = true
 		}
 		if item.Type != "message" {
 			continue
@@ -585,11 +609,11 @@ func readAIOutput(raw []byte) ([]json.RawMessage, string, error) {
 			}
 		}
 	}
-	plain := strings.Join(text, "\n")
-	if strings.TrimSpace(plain) == "" {
-		return nil, "", errors.New("OpenAI response has no text")
+	output.text = strings.Join(text, "\n")
+	if strings.TrimSpace(output.text) == "" {
+		return aiOutput{}, errors.New("OpenAI response has no text")
 	}
-	return response.Output, plain, nil
+	return output, nil
 }
 
 type webCitation struct {
@@ -785,8 +809,8 @@ func (a *app) generationFailed(ctx context.Context, c chatState, last, cost int6
 	})
 }
 
-func (a *app) finishGeneration(ctx context.Context, c chatState, req aiRequest, output []json.RawMessage, text string, cost int64) error {
-	raw, err := json.Marshal(output)
+func (a *app) finishGeneration(ctx context.Context, c chatState, req aiRequest, output aiOutput, cost int64) error {
+	raw, err := json.Marshal(output.items)
 	if err != nil {
 		return err
 	}
@@ -809,12 +833,20 @@ func (a *app) finishGeneration(ctx context.Context, c chatState, req aiRequest, 
 		if err != nil {
 			return err
 		}
+		text := output.text
 		if a.cfg.showCredits {
 			label := "Списано"
 			if req.hasTranscripts && req.prepCost == 0 {
 				label = "Списано за ответ"
 			}
 			text += fmt.Sprintf("\n\n💜 %s: %s · Осталось: %d", label, creditAmount(credits), current)
+			if output.webSearchCost != nil || output.webSearch {
+				text += "\n🔎 Веб-поиск"
+				if output.webSearchCost != nil {
+					searchCredits := credits - a.creditsForCost(total-*output.webSearchCost)
+					text += " · " + creditAmount(searchCredits) + " из общего списания"
+				}
+			}
 		}
 		if err := enqueue(tx, c.id, outgoingMessage{Text: text, TextFormat: "markdown"}); err != nil {
 			return err
