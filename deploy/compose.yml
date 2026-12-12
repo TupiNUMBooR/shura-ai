@@ -70,7 +70,7 @@ services:
     volumes:
       - tailscale_state:/var/lib/tailscale
     environment:
-      TS_HOSTNAME: shura-openai-server
+      TS_HOSTNAME: shura-ai
       TS_AUTHKEY: ${TS_AUTHKEY:?}
       TS_AUTH_ONCE: "true"
       TS_STATE_DIR: /var/lib/tailscale
