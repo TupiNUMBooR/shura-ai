@@ -55,10 +55,11 @@ type button struct {
 }
 
 type outgoingMessage struct {
-	ChatID     string     `json:"chat_id,omitempty"`
-	Text       string     `json:"text"`
-	TextFormat string     `json:"text_format,omitempty"`
-	Buttons    [][]button `json:"buttons,omitempty"`
+	ChatID      string     `json:"chat_id,omitempty"`
+	Text        string     `json:"text"`
+	TextFormat  string     `json:"text_format,omitempty"`
+	LinkPreview string     `json:"link_preview,omitempty"`
+	Buttons     [][]button `json:"buttons,omitempty"`
 }
 
 func (a *app) routes() http.Handler {

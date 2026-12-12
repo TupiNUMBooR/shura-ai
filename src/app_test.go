@@ -514,6 +514,10 @@ func TestPaidAndTestOrders(t *testing.T) {
 	await(t, "receipt message", func() bool {
 		return strings.Contains(p.text("chat"), "Чек об оплате: https://tax.example/receipt")
 	})
+	if got := scalar(t, a, `SELECT count(*) FROM messenger_outbox
+		WHERE json_extract(CAST(body AS TEXT),'$.link_preview')='disabled'`); got != 1 {
+		t.Fatalf("queued %d messages with link previews disabled, want 1", got)
+	}
 	if creates.Load() != 2 || receipts.Load() != 1 || scalar(t, a, "SELECT sum(delta) FROM credit_entries") != 3000 {
 		t.Fatal("payment, receipt or credit was duplicated")
 	}
