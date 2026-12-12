@@ -31,6 +31,10 @@
 # OpenAI
 OPENAI_API_KEY=
 
+# Tailscale для OpenAI
+TS_AUTHKEY=
+TS_EXIT_NODE=
+
 # MAX и логи
 MAX_BOT_TOKEN=
 MAX_DEBUG_CHAT_ID=
@@ -45,7 +49,7 @@ NPD_INN=
 NPD_PASSWORD=
 ```
 
-Профиль OpenVPN для доступа к OpenAI положи в `data/client.ovpn`.
+В `TS_AUTHKEY` укажи ключ регистрации устройства в своей сети Tailscale. В `TS_EXIT_NODE` укажи Tailscale IP или имя устройства, настроенного как exit node. Ключ используется при первой регистрации. Состояние контейнера сохраняется в томе `tailscale_state`. Для сервера заполни эти же поля в `deploy/.env`. Для локального запуска и сервера можно создать по отдельному одноразовому ключу. [Настройки Docker](https://tailscale.com/docs/features/containers/docker/docker-params) · [Выбор exit node](https://tailscale.com/docs/features/exit-nodes/use)
 
 Запусти:
 

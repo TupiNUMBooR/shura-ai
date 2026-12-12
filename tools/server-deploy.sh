@@ -6,13 +6,13 @@ SCRIPT_NAME="$(basename "$0")"
 
 main() {
   if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
-    printf 'Usage: %s\nRun from the project root with SSH_ADDRESS and REMOTE_DIR in .env.\nCopies deploy/.env, deploy/compose.yml and deploy/data/client.ovpn, then pulls and restarts Compose services over SSH.\n' "$SCRIPT_NAME"
+    printf 'Usage: %s\nRun from the project root with SSH_ADDRESS and REMOTE_DIR in .env.\nCopies deploy/.env and deploy/compose.yml, then pulls and restarts Compose services over SSH.\n' "$SCRIPT_NAME"
     return 0
   fi
   [[ $# -eq 0 ]] || error 2 "Unexpected arguments"
 
   local required
-  for required in .env deploy/.env deploy/compose.yml deploy/data/client.ovpn; do
+  for required in .env deploy/.env deploy/compose.yml; do
     [[ -f "$required" ]] || error 66 "Missing file: $required"
   done
   source ./.env
@@ -35,9 +35,9 @@ main() {
   log "Create deployment directory"
   ssh "${ssh_opts[@]}" -- "$SSH_ADDRESS" "mkdir -p -- $remote_dir"
 
-  log "Upload Compose, environment and VPN profile"
+  log "Upload Compose and environment"
   rsync -a -s --relative --no-implied-dirs --checksum -e "$rsync_ssh" -- \
-    deploy/./.env deploy/./compose.yml deploy/./data/client.ovpn "$SSH_ADDRESS:${REMOTE_DIR%/}/"
+    deploy/./.env deploy/./compose.yml "$SSH_ADDRESS:${REMOTE_DIR%/}/"
 
   log "Pull images, restart services and follow logs"
   ssh -t "${ssh_opts[@]}" -- "$SSH_ADDRESS" "

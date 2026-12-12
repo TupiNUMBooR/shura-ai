@@ -24,9 +24,9 @@ services:
     image: ghcr.io/tupinumboor/docker-logs-to-max:latest
     restart: unless-stopped
     environment:
-      MAX_BOT_TOKEN: ${MAX_BOT_TOKEN}
-      MAX_DEBUG_CHAT_ID: ${MAX_DEBUG_CHAT_ID}
-      MAX_ALERT_CHAT_ID: ${MAX_ALERT_CHAT_ID}
+      MAX_BOT_TOKEN: ${MAX_BOT_TOKEN:?}
+      MAX_DEBUG_CHAT_ID: ${MAX_DEBUG_CHAT_ID:?}
+      MAX_ALERT_CHAT_ID: ${MAX_ALERT_CHAT_ID:?}
       LOG_BATCH_SECONDS: 300
       CONTEXT_BEFORE_LINES: 10
       INCIDENT_DELAY_SECONDS: 2
@@ -37,7 +37,7 @@ services:
     image: ghcr.io/tupinumboor/max-gateway:latest
     restart: unless-stopped
     environment:
-      MAX_BOT_TOKEN: ${MAX_BOT_TOKEN}
+      MAX_BOT_TOKEN: ${MAX_BOT_TOKEN:?}
       GATEWAY_ID: max-main
       MAX_DOWNLOAD_FILE_MIB: ${MAX_DOWNLOAD_FILE_MIB:-20}
       MESSENGER_CALLBACK_URL: http://shura-ai:8080/v1/events/messenger
@@ -50,27 +50,35 @@ services:
     image: ghcr.io/tupinumboor/openai-gateway:latest
     restart: unless-stopped
     environment:
-      OPENAI_API_KEY: ${OPENAI_API_KEY}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:?}
     network_mode: "service:vpn"
     depends_on:
       vpn:
         condition: service_healthy
 
   vpn:
-    image: ghcr.io/qdm12/gluetun:latest
+    image: tailscale/tailscale:latest
     restart: unless-stopped
     cap_add:
       - NET_ADMIN
     devices:
       - /dev/net/tun:/dev/net/tun
     volumes:
-      - ./data:/vpn:ro
+      - tailscale_state:/var/lib/tailscale
     environment:
-      VPN_SERVICE_PROVIDER: custom
-      VPN_TYPE: openvpn
-      OPENVPN_CUSTOM_CONFIG: /vpn/client.ovpn
-      # LOG_LEVEL: "warn"
-      FIREWALL_INPUT_PORTS: "8080"
+      TS_HOSTNAME: shura-openai-server
+      TS_AUTHKEY: ${TS_AUTHKEY:?}
+      TS_AUTH_ONCE: "true"
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_USERSPACE: "false"
+      TS_EXTRA_ARGS: "--exit-node=${TS_EXIT_NODE:?} --exit-node-allow-lan-access --shields-up"
+      TS_ENABLE_HEALTH_CHECK: "true"
+      TS_LOCAL_ADDR_PORT: 127.0.0.1:9002
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9002/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
     networks:
       default:
         aliases:
@@ -80,8 +88,8 @@ services:
     image: ghcr.io/tupinumboor/yookassa-gateway:latest
     restart: unless-stopped
     environment:
-      YOOKASSA_SHOP_ID: ${YOOKASSA_SHOP_ID}
-      YOOKASSA_SECRET_KEY: ${YOOKASSA_SECRET_KEY}
+      YOOKASSA_SHOP_ID: ${YOOKASSA_SHOP_ID:?}
+      YOOKASSA_SECRET_KEY: ${YOOKASSA_SECRET_KEY:?}
       YOOKASSA_RETURN_URL: https://web.max.ru/829005994
       YOOKASSA_CALLBACK_URL: http://shura-ai:8080/v1/events/payment
     volumes:
@@ -94,5 +102,8 @@ services:
       - ${NPD_DNS_SERVER:-8.8.8.8}
     environment:
       NPD_DEVICE_ID: 000000000000000000003
-      NPD_INN: ${NPD_INN}
-      NPD_PASSWORD: ${NPD_PASSWORD}
+      NPD_INN: ${NPD_INN:?}
+      NPD_PASSWORD: ${NPD_PASSWORD:?}
+
+volumes:
+  tailscale_state:

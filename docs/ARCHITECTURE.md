@@ -324,7 +324,7 @@ WHERE closed_at IS NOT NULL
 
 ## Локальный Compose
 
-`compose.yml` в корне — локальная сборка окружения для разработки. Нужен Docker с Compose и доступный для Gluetun `/dev/net/tun`. В той же родительской директории должны лежать `docker-logs-to-max`, `max-gateway`, `openai-gateway`, `yookassa-gateway` и `npd-gateway`. Они собираются из соседних каталогов. Команда из корня Шуры — `tools/run.sh`. Скрипт выполняет `docker compose down --remove-orphans`, затем `docker compose up --build` и после штатного возврата снова `down --remove-orphans`. Команда `docker compose config --quiet` проверяет конфигурацию и подстановку переменных. Пока контейнер Шуры спит, запуск поднимает окружение, а HTTP-ручки приложения недоступны. [README](../README.md) · [Compose](../compose.yml) · [Скрипт запуска](../tools/run.sh) · [Заглушка](../Dockerfile)
+`compose.yml` в корне — локальная сборка окружения для разработки. Нужен Docker с Compose и доступный для Tailscale `/dev/net/tun`. В той же родительской директории должны лежать `docker-logs-to-max`, `max-gateway`, `openai-gateway`, `yookassa-gateway` и `npd-gateway`. Они собираются из соседних каталогов. Команда из корня Шуры — `tools/run.sh`. Скрипт выполняет `docker compose down --remove-orphans`, затем `docker compose up --build` и после штатного возврата снова `down --remove-orphans`. Команда `docker compose config --quiet` проверяет конфигурацию и подстановку переменных. Пока контейнер Шуры спит, запуск поднимает окружение, а HTTP-ручки приложения недоступны. [README](../README.md) · [Compose](../compose.yml) · [Скрипт запуска](../tools/run.sh) · [Заглушка](../Dockerfile)
 
 ### Сеть и файлы
 
@@ -335,23 +335,22 @@ WHERE closed_at IS NOT NULL
 | Колбэк MAX | `http://shura-ai:8080/v1/events/messenger`. |
 | Колбэк ЮKassa | `http://shura-ai:8080/v1/events/payment`. |
 | Адреса шлюзов у Шуры | `MAX_GATEWAY_URL=http://max-gateway:8080`, `OPENAI_GATEWAY_URL=http://openai-gateway:8080`, `YOOKASSA_GATEWAY_URL=http://yookassa-gateway:8080`, `NPD_GATEWAY_URL=http://npd-gateway:8080`. |
-| OpenAI через VPN | `openai-gateway` использует `network_mode: service:vpn` и ждёт `service_healthy`. У Gluetun сетевой псевдоним `openai-gateway`. Его `FIREWALL_INPUT_PORTS=8080` пропускает входящий трафик внутри сети к шлюзу. |
-| Профиль OpenVPN | На хосте `data/client.ovpn`, в контейнере `/vpn/client.ovpn`. Каталог монтируется только для чтения. VPN-сертификаты и ключи находятся в профиле. `OPENAI_API_KEY` относится к API OpenAI и берётся из `.env`. |
+| OpenAI через Tailscale | `openai-gateway` использует `network_mode: service:vpn` и ждёт `service_healthy`. Сетевой псевдоним `openai-gateway` закреплён за сервисом `vpn`. Флаг `--exit-node-allow-lan-access` сохраняет связь с сетью Compose, а `--shields-up` закрывает входящие соединения из сети Tailscale. |
+| Настройка Tailscale | `TS_AUTHKEY` регистрирует контейнер, а `TS_EXIT_NODE` выбирает устройство для выхода в интернет. Заполни их в `.env` для локального запуска и в `deploy/.env` для сервера. Состояние сохраняется в томе `tailscale_state`. |
 | SQLite | Все файлы лежат прямо в `./data`: `shura-ai.sqlite`, `max-gateway.sqlite`, `yookassa-gateway.sqlite`. Шура получает `SHURA_DB_PATH=/data/shura-ai.sqlite`. В старом checkout ЮKassa файл назывался `yookassa.sqlite`, актуальное имя берём из её `src/main.go`. Своих SQLite у OpenAI и НПД нет. |
 
 Из корневого `.env` нужны `OPENAI_API_KEY`, `MAX_BOT_TOKEN`, `MAX_DEBUG_CHAT_ID`, `MAX_ALERT_CHAT_ID`, `YOOKASSA_SHOP_ID`, `YOOKASSA_SECRET_KEY`, `NPD_INN`, `NPD_DEVICE_ID` и `NPD_PASSWORD`. OpenAI API key уходит только в OpenAI-шлюз. MAX-токен нужен MAX-шлюзу и сборщику логов, ID чатов нужны сборщику. Токены ЮKassa и НПД получает соответствующий шлюз. `NPD_PAYMENT_TYPE` можно задать для НПД. В текущем Compose значение по умолчанию `WIRE`. `VERSION` по умолчанию `dev`. Публичную ссылку возврата уже задаёт Compose. При правках локального `.env` сохраняем закомментированные варианты настроек. [README](../README.md) · [Compose](../compose.yml)
 
 ### Диагностика VPN
 
-В текущем Compose у Gluetun `LOG_LEVEL: "warn"`, настройка `OPENVPN_VERBOSITY: "0"` оставлена комментарием. Уровень `error` оставит ошибки, `attach: false` уберёт поток VPN из вывода `docker compose up` с сохранением логов для явного чтения. Драйвер `logging: { driver: "none" }` временно заглушит сохранение вывода Docker и лишит его также сборщик логов. Эти варианты обсуждались для диагностики шума, а текущий Compose использует значения из файла. [Compose](../compose.yml) · [Уровни Gluetun](https://github.com/qdm12/gluetun-wiki/blob/main/setup/options/others.md) · [Параметры OpenVPN](https://github.com/qdm12/gluetun-wiki/blob/main/setup/options/openvpn.md) · [Драйверы Docker](https://docs.docker.com/engine/logging/configure/#supported-logging-drivers)
-
-При отсутствии файла Docker может создать контейнер, потому что bind mount привязан к каталогу. Gluetun читает профиль при запуске и создаёт внутреннюю рабочую копию. Удаление исходного профиля после этого может не влиять на уже запущенный туннель. `restart: unless-stopped` позволяет контейнеру перегружаться. В наблюдавшемся выводе Compose VPN был `unhealthy`, поэтому `openai-gateway` не стартовал по условию `service_healthy`. Эта строка объясняет отказ зависимости, причину проверки видно по состоянию здоровья и логам. Менять mount VPN из-за этой диагностики не договаривались.
+Проверка `/healthz` подтверждает, что контейнер получил адрес в сети Tailscale. Чтобы проверить выход в интернет, сравни IP из последней команды с публичным IP выбранного exit node. Команда выполняется в том же сетевом пространстве, что и OpenAI-шлюз. [Docker-параметры Tailscale](https://tailscale.com/docs/features/containers/docker/docker-params) · [Проверка exit node](https://tailscale.com/docs/features/exit-nodes/use)
 
 ```sh
 docker compose ps -a vpn
 docker compose logs --tail=50 vpn
 docker inspect --format '{{range .State.Health.Log}}{{println .ExitCode .Output}}{{end}}' "$(docker compose ps -aq vpn)"
-docker compose exec -T vpn ls -l /vpn/client.ovpn
+docker compose exec -T vpn tailscale status
+docker compose exec -T vpn wget -qO- https://ipinfo.io/ip
 ```
 
 ## Релиз
