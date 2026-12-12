@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"mime"
 	"os"
 	"slices"
 	"strings"
@@ -18,6 +19,7 @@ const (
 	noCredits             = "Кредиты закончились. Пополни баланс, чтобы продолжить."
 	aiUnavailable         = "Не получилось ответить. Попробуй ещё раз. Если ошибка повторяется, сделай /reset"
 	unsupportedAttachment = "Не смогла обработать вложение. Попробуй отправить его в другом формате."
+	unsupportedVideo      = "Видео я пока не смотрю. Кинь скрин или опиши, что там, — разберёмся 💜"
 )
 
 type chatState struct {
@@ -98,6 +100,20 @@ func (a *app) consumeMessage(ctx context.Context, c chatState) (bool, error) {
 		if _, err := tx.Exec("UPDATE messenger_inbox SET processed_at=? WHERE id=?", now(), id); err != nil {
 			return err
 		}
+		attachments := e.Attachments[:0]
+		for _, file := range e.Attachments {
+			mediaType, _, _ := mime.ParseMediaType(file.ContentType)
+			if !strings.HasPrefix(mediaType, "video/") {
+				attachments = append(attachments, file)
+				continue
+			}
+			if _, err := tx.Exec(`UPDATE messenger_inbox SET files_json=json_remove(files_json,'$.'||json_quote(?))
+				WHERE id=?`, file.Part, id); err != nil {
+				return err
+			}
+			attachmentNotice = unsupportedVideo
+		}
+		e.Attachments = attachments
 		if attachmentNotice != "" {
 			if err := say(tx, c.id, attachmentNotice); err != nil {
 				return err

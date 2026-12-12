@@ -686,10 +686,42 @@ func TestUnsupportedAttachmentsNotifyOnceAndRemoveBytes(t *testing.T) {
 		post(t, server.URL+"/v1/events/messenger", mp.FormDataContentType(), bytes.NewReader(body.Bytes()), 204)
 	}
 	await(t, "one notice and reply", func() bool {
-		return p.text("chat") == unsupportedAttachment+"|ответ на подпись"
+		return p.text("chat") == unsupportedVideo+"|ответ на подпись"
 	})
 	if scalar(t, a, "SELECT count(*) FROM messenger_inbox i,json_each(i.files_json)") != 0 {
 		t.Fatal("unsupported attachment bytes stayed in inbox")
+	}
+}
+
+func TestVideoOnlyNotifiesWithoutCredits(t *testing.T) {
+	var p testPlatform
+	a, server := testApp(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("video-only message reached %s", r.URL.Path)
+		w.WriteHeader(http.StatusBadRequest)
+	}, p.serve)
+	a.cfg.welcomeCredits = 0
+	startWorkers(t, a)
+
+	var body bytes.Buffer
+	mp := multipart.NewWriter(&body)
+	_ = mp.WriteField("event", `{"type":"message_received","gateway_id":"max-main","event_id":"videos",
+		"chat_id":"chat","user_id":"user","chat_type":"dialog","message_id":"videos",
+		"attachments":[{"part":"file_1","filename":"clip.mp4","content_type":"video/mp4"},
+		{"part":"file_2","filename":"clip.webm","content_type":"video/webm"}]}`)
+	for _, part := range []string{"file_1", "file_2"} {
+		file, _ := mp.CreateFormFile(part, "file")
+		_, _ = file.Write([]byte("video bytes"))
+	}
+	_ = mp.Close()
+	post(t, server.URL+"/v1/events/messenger", mp.FormDataContentType(), bytes.NewReader(body.Bytes()), 204)
+
+	await(t, "one video notice", func() bool {
+		return p.text("chat") == unsupportedVideo
+	})
+	if scalar(t, a, "SELECT count(*) FROM messenger_outbox") != 1 ||
+		scalar(t, a, "SELECT count(*) FROM ai_input") != 0 ||
+		scalar(t, a, "SELECT count(*) FROM messenger_inbox i,json_each(i.files_json)") != 0 {
+		t.Fatal("expected one notice, no AI input and no stored video bytes")
 	}
 }
 
