@@ -324,7 +324,7 @@ WHERE closed_at IS NOT NULL
 
 ## Локальный Compose
 
-`compose.yml` в корне — локальная сборка окружения для разработки. Нужен Docker с Compose и доступный для Tailscale `/dev/net/tun`. В той же родительской директории должны лежать `docker-logs-to-max`, `max-gateway`, `openai-gateway`, `yookassa-gateway` и `npd-gateway`. Они собираются из соседних каталогов. Команда из корня Шуры — `tools/run.sh`. Скрипт выполняет `docker compose down --remove-orphans`, затем `docker compose up --build` и после штатного возврата снова `down --remove-orphans`. Команда `docker compose config --quiet` проверяет конфигурацию и подстановку переменных. Пока контейнер Шуры спит, запуск поднимает окружение, а HTTP-ручки приложения недоступны. [README](../README.md) · [Compose](../compose.yml) · [Скрипт запуска](../tools/run.sh) · [Заглушка](../Dockerfile)
+`compose.yml` в корне — локальная сборка окружения для разработки. Нужен Docker с Compose и доступный для Tailscale `/dev/net/tun`. В той же родительской директории должны лежать `docker-logs-to-max`, `max-gateway`, `openai-gateway`, `yookassa-gateway` и `npd-gateway`. Они собираются из соседних каталогов. Команда из корня Шуры — `tools/run.sh`. Скрипт выполняет `docker compose down --remove-orphans`, затем `docker compose up --build` и при выходе снова вызывает `down --remove-orphans`, сохраняя код ошибки запуска. Команда `docker compose config --quiet` проверяет конфигурацию и подстановку переменных. Пока контейнер Шуры спит, запуск поднимает окружение, а HTTP-ручки приложения недоступны. [README](../README.md) · [Compose](../compose.yml) · [Скрипт запуска](../tools/run.sh) · [Заглушка](../Dockerfile)
 
 ### Сеть и файлы
 
